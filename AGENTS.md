@@ -34,7 +34,7 @@ cc -std=c11 -O2 -Wall -Wextra tests/nux-run-test.c -o /tmp/nux-run-test && /tmp/
 | `src/main.rs` | Window, graphics driver choice, allocator settings |
 | `src/app.rs` | State (`Ui`, all signals), jobs, log, launching |
 | `src/backend.rs` | Settings, Git and install commands, config files, desktop entries. No interface code. |
-| `src/nuxlink.rs` | State of the NuxLink panels, sent clips, and the calls of NuxFX's `scripts/nuxlink.py` |
+| `src/nuxlink.rs` | State of the NuxLink panels, sent clips, and the calls of NuxFX's `scripts/nuxlink.py` and PremiereNux's `scripts/nuxlink_blender.py` |
 | `src/system.rs` | Process monitor, hardware, folder sizes, desktop colors, notifications |
 | `src/theme.rs` | Material You colors |
 | `src/view/` | Shell and one file per page |

@@ -63,11 +63,12 @@ Premiere Pro also needs Vulkan 1.3 and PipeWire or PulseAudio. [Setting up both]
 
 ## What you can do
 
-<img src="assets/readme/nuxlink.png" alt="The NuxLink page: both editors connected, with the clips that were sent" width="100%">
+<img src="assets/readme/nuxlink.png" alt="The NuxLink page: both editors connected, with the clips that were sent and Blender" width="100%">
 
 ### Move clips between the editors
 
-**NuxLink** sends the clips you select in Premiere Pro to After Effects and brings the finished renders back.
+**NuxLink** turns the clips you select in Premiere Pro into a live After Effects composition: each change shows on the timeline without a render.
+It also sends clips to Blender and brings the finished renders back.
 Connect both editors with one press, see what was sent and what is rendered, and share effects between them.
 [How NuxLink works](GUIDE.md#nuxlink)
 

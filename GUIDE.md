@@ -31,7 +31,7 @@ Fonts and icons are built in.
 |---|---|
 | **Apps** | Both editors: open, update or force close. **More** has the check, the menu entry repair, the last log and the program folder. Below, for the selected one: live memory and processor use, new changes, internet access |
 | **Plug-ins** | Install by dropping files or choosing them, open plug-in apps, remove a plug-in with the icon beside it |
-| **NuxLink** | Connect the editors, sent clips and their renders, shared effects, Influx |
+| **NuxLink** | Connect the editors, sent clips and their renders, shared effects, Blender, Influx |
 | **Activity** | Output of every job with filters and search, and a command line in the repository folder |
 | **Options** | Every setting of the editor's own config file. Changes wait for **Save**. A changed setting has an icon beside it that resets it to its default. |
 | **Setup** | Install, set up both editors, folders, storage and earlier versions |
@@ -98,14 +98,22 @@ Run it again after `git pull` to update. `./install.sh --remove` takes all three
 
 ## NuxLink
 
-NuxLink sends a selection from Premiere Pro to After Effects and returns the render. Both editors read the same files, and nothing leaves the computer.
+NuxLink replaces a selection in Premiere Pro with a live After Effects composition, or sends it to After Effects or Blender and returns the render. All read the same files, and nothing leaves the computer.
 
 1. Close both editors and press **Connect** on the **NuxLink** page. **Set up shared** and **Set up separate** do this too.
-2. In Premiere Pro save the project, select clips and press **Send to After Effects** in **Window > Extensions > NuxLink**.
+2. In Premiere Pro save the project and select clips. In **Window > Extensions > NuxLink** press **Replace with a live After Effects composition**.
+   The composition appears in After Effects by itself, with motion, speed and most effects. Each change shows in Premiere without a render.
+   This needs both editors in one installation (**Set up shared**).
+
+To render instead, press **Send to After Effects or Blender**, and then:
+
 3. In After Effects open **Window > NuxLink.jsx**, pick the job and press **Open as composition**. Then press **Render back to Premiere**.
 4. In Premiere Pro press **Import finished renders**.
 
-**Sent clips** lists the last 20 selections and whether each has a render. **Repair** appears when a repository moved or a panel is gone.
+**Blender** 4.2 or newer: close it and press **Add to Blender**. In Blender press **N** in the 3D view, open the **NuxLink** tab and pick the clips.
+They show behind a 3D scene; **Render back to Premiere** there returns both together. If the button asks for an update, update PremiereNux first.
+
+**Sent clips** lists the last 20 selections and whether each has a render, and opens them in Blender. **Repair** appears when a repository moved or a panel is gone.
 **Share effects** is for editors in separate Wine prefixes; a shared prefix has one effects folder already.
 **Disconnect** keeps projects and renders, but Premiere Pro finds the renders only while connected.
 Formats, permissions and older versions: [NuxLink guide](https://github.com/BuggingDev/PremiereNux/blob/main/nuxlink/README.md).

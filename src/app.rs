@@ -1113,6 +1113,36 @@ pub fn remove_influx() {
         || nuxlink_job("Influx removal", with_state(|s| nuxlink::influx(&s.profiles, None))));
 }
 
+fn blender_job(label: &str, option: &str) {
+    if !idle() { return }
+    match with_state(|s| nuxlink::blender_tool(&s.profiles)) {
+        Ok(tool) => run_job(save_fields(), label, format!("python3 -IB {}{option}", shq(&tool.to_string_lossy())), After::default(), |_| look_at_nuxlink()),
+        Err(e) => problem(e),
+    }
+}
+
+pub fn add_to_blender() { blender_job("NuxLink for Blender", "") }
+
+pub fn remove_from_blender() {
+    confirm(ConfirmRequest::new("Remove NuxLink from Blender?", "Your Blender files and renders stay.")
+        .with_accept_label("Remove").with_reject_label("Cancel").destructive(),
+        || blender_job("NuxLink removal from Blender", " --remove"));
+}
+
+/// Starts Blender with sent clips.
+pub fn open_in_blender(job: &str) {
+    let tool = match with_state(|s| nuxlink::blender_tool(&s.profiles)) { Ok(tool) => tool, Err(e) => return problem(e) };
+    let started = command("python3").arg("-IB").arg(tool).args(["--open", job]).process_group(0)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    match started {
+        Ok(mut child) => {
+            log("[OK] starting Blender with the clips");
+            background(move || child.wait().is_ok_and(|s| s.success()), |_, fine| if !fine { problem("Blender stopped with an error.") });
+        }
+        Err(e) => problem(format!("Could not start Blender: {e}")),
+    }
+}
+
 /// Starts a program of the Wine prefix. Reading the network state and starting
 /// Wine happen on a worker.
 fn start_program(name: String, exe: String, args: String) {
