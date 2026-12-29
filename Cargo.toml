@@ -1,0 +1,18 @@
+[package]
+name = "nuxapps"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+# Pinned: its API still changes between small releases.
+iron-engine-ui = { version = "=0.6.1", default-features = false, features = ["native-host", "native-accessibility", "font-geist", "image-png", "components-data", "charts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+# The interface library's own winit, only to name the window after nuxapps.desktop.
+winit = { package = "iron-engine-winit", version = "0.30.16", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

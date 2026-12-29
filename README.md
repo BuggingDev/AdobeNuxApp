@@ -1,0 +1,107 @@
+<div align="center">
+
+<a href="#install"><img src="assets/readme/hero.png" alt="NuxApps: After Effects and Premiere Pro on Linux, from one window" width="100%"></a>
+
+<br>
+
+[![Discord](https://img.shields.io/badge/Discord-Join_us-5865F2?logo=discord&logoColor=white)](https://discord.gg/AuFs3x7EZC)
+[![License](https://img.shields.io/badge/license-MIT-9999ff)](LICENSE)
+![Linux x86-64](https://img.shields.io/badge/Linux-x86--64-9999ff?logo=linux&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-native_GPU_interface-9999ff?logo=rust&logoColor=white)
+
+<a href="#install"><img src="assets/readme/install.svg" alt="" width="16"> Install</a> &nbsp;&nbsp; <a href="#your-first-editor"><img src="assets/readme/link.svg" alt="" width="16"> First editor</a> &nbsp;&nbsp; <a href="GUIDE.md"><img src="assets/readme/guide.svg" alt="" width="16"> Guide</a>
+
+</div>
+
+NuxApps installs, updates and opens Adobe After Effects and Premiere Pro on Linux.
+It does the terminal work of [NuxFX](https://github.com/BuggingDev/NuxFX) and
+[PremiereNux](https://github.com/BuggingDev/PremiereNux) for you and shows every step it runs.
+
+## Install
+
+```sh
+git clone https://github.com/BuggingDev/AdobeNuxApp.git
+cd AdobeNuxApp
+./install.sh
+```
+
+This builds NuxApps, which takes a few minutes, and adds it to your applications menu. It does not use `sudo`.
+
+<details>
+<summary><b>What the build needs</b></summary>
+
+<br>
+
+Rust 1.90 or newer, a C compiler, Git and the libseccomp headers. Zenity opens the file pickers, and the window needs a Vulkan driver.
+
+| System | Command |
+| --- | --- |
+| Arch, CachyOS | `sudo pacman -S --needed base-devel git rust libseccomp zenity` |
+| Fedora | `sudo dnf install gcc git cargo libseccomp-devel zenity` |
+| Debian, Ubuntu | `sudo apt install build-essential git libseccomp-dev zenity`, and Rust from [rustup.rs](https://rustup.rs) |
+| openSUSE | `sudo zypper install gcc git cargo libseccomp-devel zenity` |
+
+</details>
+
+**Update:** `git pull`, then `./install.sh`. &nbsp; **Remove:** `./install.sh --remove`. Your editors stay installed.
+
+## Your first editor
+
+<img src="assets/readme/get.png" alt="NuxApps before the first installation, with the buttons Get PremiereNux and Get NuxFX" width="100%">
+
+1. Press **Get PremiereNux** or **Get NuxFX**. NuxApps downloads the project.
+2. Press **Set up** and choose the editor's folder from your licensed Windows installation.
+3. Press **Install**. When it is done, **Open** starts the editor.
+
+| Editor | Versions | Project | Free space |
+| --- | --- | --- | --- |
+| **After Effects** | 2024, 2026, 2027 | [NuxFX](https://github.com/BuggingDev/NuxFX) | about 10 GB |
+| **Premiere Pro** | 2024, 2026, 2027 | [PremiereNux](https://github.com/BuggingDev/PremiereNux) | about 15 GB |
+
+Want both? **Set up shared** on the **Setup** page installs them into one Wine prefix, which saves space and shares MediaCore effects.
+Premiere Pro also needs Vulkan 1.3 and PipeWire or PulseAudio. [Setting up both](GUIDE.md#set-up-both)
+
+## What you can do
+
+<img src="assets/readme/nuxlink.png" alt="The NuxLink page: both editors connected, with the clips that were sent" width="100%">
+
+### Move clips between the editors
+
+**NuxLink** sends the clips you select in Premiere Pro to After Effects and brings the finished renders back.
+Connect both editors with one press, see what was sent and what is rendered, and share effects between them.
+[How NuxLink works](GUIDE.md#nuxlink)
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/readme/plugins.png" alt="The plug-ins page">
+<h3>Drop in plug-ins</h3>
+Drop a package on the window to install it. Effects, extension panels and scripts are listed and removed in one place.
+</td>
+<td width="50%" valign="top">
+<img src="assets/readme/options.png" alt="The options page">
+<h3>Change any option</h3>
+Every setting of both projects, with a short explanation. A changed one gets an icon that takes it back to its default.
+</td>
+</tr>
+</table>
+
+- **Update** both editors from the first page. NuxApps looks for new versions when it opens.
+- **Take an editor offline** with one switch. It also counts when you start the editor from your applications menu.
+- **Find problems** with **Check the installation** under **More**, and follow the output of every job on the **Activity** page.
+- **Reach everything** with <kbd>Ctrl</kbd> + <kbd>K</kbd>.
+
+[All pages and shortcuts](GUIDE.md#pages) · [How offline mode works](GUIDE.md#internet-access)
+
+## Community
+
+<a href="https://discord.gg/AuFs3x7EZC"><img src="assets/readme/discord.png" alt="Join us on Discord" width="100%"></a>
+
+Found a bug? [Open an issue](https://github.com/BuggingDev/AdobeNuxApp/issues) or ask on [Discord](https://discord.gg/AuFs3x7EZC).
+The editors have their own guides: [NuxFX](https://github.com/BuggingDev/NuxFX/blob/main/GUIDE.md) and
+[PremiereNux](https://github.com/BuggingDev/PremiereNux/blob/main/GUIDE.md).
+
+---
+
+<sub>NuxApps is under the [MIT license](LICENSE). It contains no Adobe software and no licenses.
+Adobe, After Effects and Premiere Pro are trademarks of Adobe. This is an independent project, not affiliated with or endorsed by Adobe.</sub>
