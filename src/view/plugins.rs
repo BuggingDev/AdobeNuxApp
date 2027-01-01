@@ -12,7 +12,7 @@ fn matches(words: &[&str]) -> bool {
 }
 
 fn install() -> FlexContainer {
-    col(12.0).with_child(heading(icons::UPLOAD_FILE, "Install a plug-in", "Drop files anywhere in this window, or choose them here."))
+    col(12.0).with_child(heading(icons::UPLOAD_FILE, "Install a plug-in", "Drop trusted packages here. Without Xvfb, setup opens on your desktop."))
         .with_child(row(8.0)
             .with_child(grow(FlexContainer::col()).with_child(field("Package or folder", ui().plugin_path).with_leading_icon(icons::PACKAGE_2)
                 .with_on_submit(|_| app::install_plugin())))

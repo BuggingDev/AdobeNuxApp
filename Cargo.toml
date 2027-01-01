@@ -11,6 +11,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # The interface library's own winit, only to name the window after nuxapps.desktop.
 winit = { package = "iron-engine-winit", version = "0.30.16", default-features = false }
 
+# Probe the local XWayland display before selecting it for file drops.
+x11rb = "0.13"
+
 [profile.release]
 codegen-units = 1
 lto = true

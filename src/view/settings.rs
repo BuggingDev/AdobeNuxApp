@@ -86,7 +86,7 @@ fn look() -> FlexContainer {
 fn shortcuts() -> FlexContainer {
     let mut out = col(10.0).with_child(heading(icons::KEYBOARD_COMMAND_KEY, "Shortcuts", "Every command is in the palette."));
     for (keys, what) in [("Ctrl+K", "All commands"), ("Ctrl+Enter", "Launch the editor"), ("Ctrl+E", "Switch the editor"),
-        ("Ctrl+U", "Update"), ("Ctrl+D", "Check the installation"), ("Alt+1", "Pages, up to Alt+7")] {
+        ("Ctrl+U", "Update"), ("Ctrl+D", "Check the installation"), ("Alt+1", "Pages, up to Alt+7"), ("Alt+8", "Fonts")] {
         let mut item = row(12.0).with_child(grow(FlexContainer::col()).with_child(text(what, TypeRole::BodyMedium)));
         if let Ok(keys) = Md3Kbd::parse(keys) { item.add_child(keys) }
         out.add_child(item);

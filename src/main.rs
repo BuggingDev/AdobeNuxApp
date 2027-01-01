@@ -66,6 +66,15 @@ mod memory {
     }
 }
 
+/// This winit version delivers file drops on X11 only. Keep native Wayland
+/// when there is no usable local XWayland server or a dedicated socket was passed.
+fn use_xwayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+        && std::env::var_os("WAYLAND_SOCKET").is_none_or(|s| s.is_empty())
+        && std::env::var("DISPLAY").is_ok_and(|s| s.starts_with(':'))
+        && x11rb::connect(None).is_ok()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == system::COLORS_FLAG) {
@@ -76,7 +85,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let drivers = vulkan_drivers();
     let mut env = vec![("WGPU_BACKEND", "vulkan"), ("VK_LOADER_LAYERS_DISABLE", "~implicit~")];
     if let Some(drivers) = &drivers { env.push(("VK_DRIVER_FILES", drivers)) }
-    backend::set_own_env(&env);
+    let xwayland = use_xwayland();
+    backend::set_own_env(&env, if xwayland { &["WAYLAND_DISPLAY"] } else { &[] });
 
     let desktop = std::thread::spawn(|| {
         let desktop = system::desktop();
@@ -90,6 +100,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut window = WinitApp::new("NuxApps", 1080, 740).with_single_instance("nuxapps")?;
     if window.hand_off_to_running_instance() { return Ok(()) }
     let ui = app::start(window.main_handle(), page);
+    if xwayland { app::log("[INFO] Using XWayland for file drops.") }
     if let Ok((desktop, colors)) = desktop.join() {
         theme::set_desktop(desktop.dark, desktop.accent);
         ui.wallpaper.set(colors);
@@ -106,6 +117,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_gpu_released_when_hidden(true)
         .with_on_idle(std::time::Duration::from_secs(2), |_| memory::give_back())
         .with_on_close_requested(|_| if app::may_close() { CloseDecision::Close } else { CloseDecision::Cancel })
+        .with_on_file_drop(|_, batch| app::files_dropped(batch.paths()))
         .with_root(view::root());
     window.run()?;
     Ok(())
