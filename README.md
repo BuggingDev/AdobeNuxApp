@@ -43,7 +43,7 @@ Rust 1.90 or newer, a C compiler, Git and the libseccomp headers. Zenity opens t
 
 </details>
 
-**Update:** `git pull`, then `./install.sh`. &nbsp; **Remove:** `./install.sh --remove`. Your editors stay installed.
+**Update:** press **Update NuxApps** on the first page, or run `git pull`, then `./install.sh`. &nbsp; **Remove:** `./install.sh --remove`. Your editors stay installed.
 
 ## Your first editor
 
@@ -90,7 +90,7 @@ Every setting of both projects, with a short explanation. A changed one gets an 
 </tr>
 </table>
 
-- **Update** both editors from the first page. NuxApps looks for new versions when it opens.
+- **Update** both editors and NuxApps itself from the first page. It looks for new versions when it opens.
 - **Take an editor offline** with one switch. It also counts when you start the editor from your applications menu.
 - **Find problems** with **Check the installation** under **More**, and follow the output of every job on the **Activity** page.
 - **Reach everything** with <kbd>Ctrl</kbd> + <kbd>K</kbd>.

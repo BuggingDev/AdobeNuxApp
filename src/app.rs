@@ -84,6 +84,10 @@ pub struct Ui {
     pub installs: Signal<[Install; 2]>,
     /// Editors whose updates are being looked for.
     pub checking: Signal<usize>,
+    /// New versions of NuxApps itself.
+    pub own_updates: Signal<Updates>,
+    /// A new NuxApps is installed, and this is still the old one.
+    pub restart: Signal<bool>,
     /// Name of the job that runs now.
     pub job: Signal<Option<String>>,
     /// Grows with every job that ended well.
@@ -197,6 +201,8 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         fields: Fields { repo: text(), home: text(), ext: text(), icon: text(), options: text(), source: text() },
         installs: Signal::new([0, 1].map(|i| first_look(&state.profiles[i]))),
         checking: Signal::new(0),
+        own_updates: Signal::new(Updates::default()),
+        restart: Signal::new(false),
         job: Signal::new(None),
         done: Signal::new(0),
         job_line: text(),
@@ -245,6 +251,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
 pub fn begin() {
     if let Err(err) = network_helper() { log(&format!("[ERROR] Network helper: {err}")); }
     for profile in with_state(|s| s.profiles.clone()) { check_status(&profile, true) }
+    check_own();
     refresh_desktop();
     page_opened(ui().page.get());
     thread::spawn(monitor);
@@ -408,6 +415,51 @@ pub fn check_updates_now() {
     log("[INFO] checking for updates...");
     save_fields();
     for profile in with_state(|s| s.profiles.clone()) { check_status(&profile, true) }
+    check_own();
+}
+
+// ---- NuxApps itself ----
+
+fn check_own() {
+    if ui().restart.get() { return }
+    let Some(repo) = own_repo() else { return };
+    ui().checking.update(|n| *n += 1);
+    background(move || check_own_updates(&repo), |ui, (count, commits)| {
+        ui.checking.update(|n| *n = n.saturating_sub(1));
+        if count > 0 && ui.own_updates.with(|u| u.commits != commits) {
+            log(&format!("Updates for NuxApps available:\n{}", commits.lines().map(|l| format!("  - {l}\n")).collect::<String>()));
+        }
+        ui.own_updates.set_if_changed(Updates { available: count > 0, count, commits });
+    });
+}
+
+pub fn update_own() {
+    if !idle() { return }
+    if ui().restart.get() { return restart() }
+    if !ui().own_updates.with(|u| u.available) { return toast(Notification::info("No new NuxApps version found.").with_key("own")) }
+    let Some(repo) = own_repo() else { return problem("The NuxApps folder it was built from is gone. Clone it again and run ./install.sh there.") };
+    run_job(save_fields(), "NuxApps update", own_update_command(&repo), After::default(), |code| {
+        if code != 0 { return }
+        batch(|| {
+            ui().own_updates.set(Updates::default());
+            ui().restart.set(true);
+        });
+        confirm(ConfirmRequest::new("Restart NuxApps?", "The new version is installed and starts with the next NuxApps. Open editors stay open.")
+            .with_accept_label("Restart").with_reject_label("Later"), restart);
+    });
+}
+
+/// Only one NuxApps runs at a time, so the new one waits for this one to end.
+pub fn restart() {
+    if !idle() { return }
+    save_fields();
+    let started = command("sh").args(["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"", "nuxapps"])
+        .arg(std::process::id().to_string()).arg(own_program()).process_group(0)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    match started {
+        Ok(_) => on_main(|ctx| ctx.request_exit()),
+        Err(e) => problem(format!("NuxApps did not restart: {e}. Close and open it.")),
+    }
 }
 
 fn refresh_versions(profile: Profile) {

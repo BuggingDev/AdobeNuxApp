@@ -95,7 +95,10 @@ NuxApps keeps its settings in `~/.config/nuxapps/nuxapps.conf`, separately for e
 ```
 
 It builds NuxApps, puts it at `~/.local/bin/nuxapps` and writes the menu entry `~/.local/share/applications/nuxapps.desktop`.
-Run it again after `git pull` to update. `./install.sh --remove` takes all three files away and keeps the editors and the settings.
+Keep the folder you cloned: NuxApps looks there for its own updates when it opens. **Update NuxApps** on the
+first page pulls them, builds the new version and offers a restart. Changes to documents, pictures and tests alone
+are not shown as an update, for NuxApps and for both editors. To update by hand, run `git pull` and `./install.sh`.
+ `./install.sh --remove` takes all three files away and keeps the editors and the settings.
 
 ## Set up both
 

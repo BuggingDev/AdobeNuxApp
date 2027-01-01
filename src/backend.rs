@@ -937,28 +937,49 @@ pub fn check_updates(profile: &Profile) -> (bool, usize, String) {
         .stderr(Stdio::null())
         .status();
     }
-    let count = run_capture("git", &["-C", &repo_s, "rev-list", "--count", "HEAD..@{u}"], None)
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let commits = if count > 0 {
-        run_capture(
-            "git",
-            &[
-                "-C",
-                &repo_s,
-                "log",
-                "--oneline",
-                "--max-count=8",
-                "HEAD..@{u}",
-            ],
-            None,
-        )
-        .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let (count, commits) = new_commits(&repo, "HEAD");
     (count > 0, count, commits)
 }
+
+/// Changes to these alone are no update: nothing that is installed comes from them.
+const NO_UPDATE: [&str; 9] = [":(exclude,glob)**/*.md", ":(exclude,glob)**/LICENSE*", ":(exclude)NOTICE", ":(exclude)docs", ":(exclude)tests",
+    ":(exclude)assets/readme", ":(exclude).github", ":(exclude).vscode", ":(exclude,glob)**/.git*"];
+
+/// Commits of the upstream branch after `base` that change the program: their
+/// number and the newest of them.
+pub fn new_commits(repo: &Path, base: &str) -> (usize, String) {
+    let repo = repo.to_string_lossy();
+    let range = format!("{base}..@{{u}}");
+    let git = |args: &[&str]| run_capture("git", &[&["-C", &*repo][..], args, &[&*range, "--", "."], &NO_UPDATE].concat(), None);
+    let count = git(&["rev-list", "--count", "--no-merges"]).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    (count, if count > 0 { git(&["log", "--oneline", "--no-merges", "--max-count=8"]).unwrap_or_default() } else { String::new() })
+}
+
+/// The checkout this program was built from, while it is still there.
+pub fn own_repo() -> Option<PathBuf> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    (repo.join("install.sh").is_file() && repo.join(".git").exists()).then_some(repo)
+}
+
+/// New commits since this program was built. `install.sh` writes the commit into
+/// it, so a checkout that was pulled but not built counts as an update too.
+pub fn check_own_updates(repo: &Path) -> (usize, String) {
+    let path = repo.to_string_lossy();
+    let _ = command("timeout").args(["8", "git", "-C", &path, "fetch", "--quiet", "origin"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let built = option_env!("NUXAPPS_COMMIT").filter(|c| !c.is_empty()
+        && run_capture("git", &["-C", &path, "cat-file", "-e", &format!("{c}^{{commit}}")], None).is_some());
+    new_commits(repo, built.unwrap_or("HEAD"))
+}
+
+/// A start from the menu may not have rustup's folder in PATH.
+pub fn own_update_command(repo: &Path) -> String {
+    format!("set -e; cd {}; export PATH=\"$PATH:$HOME/.cargo/bin\"; echo 'Pulling...'; git pull --ff-only; echo 'Building. This takes a few minutes.'; sh ./install.sh",
+        shq(&repo.to_string_lossy()))
+}
+
+/// Where `install.sh` puts the program.
+pub fn own_program() -> PathBuf { PathBuf::from(home_dir()).join(".local/bin/nuxapps") }
 
 pub fn change_summary(commits: &str) -> String {
     let msgs: Vec<String> = commits
@@ -2880,6 +2901,43 @@ mod suite_tests {
         ae.install_options = without_option("--yes --shared --plugins '/a  b/--shared-fx'", "--shared");
         assert_eq!(ae.install_options, "--yes --plugins '/a  b/--shared-fx'");
         assert!(!shared_mode(&ae));
+    }
+
+    #[test]
+    fn only_changes_to_the_program_are_updates() {
+        let root = std::env::temp_dir().join(format!("nuxapps 'updates' {}", std::process::id()));
+        let (up, here) = (root.join("up"), root.join("here"));
+        fs::create_dir_all(&up).unwrap();
+        let git = |dir: &Path, args: &[&str]| assert!(Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args)
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success());
+        let commit = |files: &[&str], message: &str| {
+            for file in files {
+                let path = up.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, message).unwrap();
+            }
+            git(&up, &["add", "-A"]);
+            git(&up, &["commit", "-q", "-m", message]);
+        };
+        git(&up, &["init", "-q"]);
+        commit(&["src/main.rs", "README.md"], "first");
+        git(&root, &["clone", "-q", "up", "here"]);
+        let check = || { git(&here, &["fetch", "-q"]); new_commits(&here, "HEAD") };
+        assert_eq!(check(), (0, String::new()));
+        commit(&["README.md", "GUIDE.md", "nuxlink/README.md", "docs/a.png", "tests/a.py", "assets/readme/b.png", "LICENSE", ".github/c.yml", ".gitignore"], "words");
+        assert_eq!(check(), (0, String::new()));
+        // One that changes both counts, and the words before it still do not.
+        commit(&["src/main.rs", "README.md"], "a fix");
+        commit(&["README.md"], "more words");
+        let (count, commits) = check();
+        assert!(count == 1 && commits.trim_end().ends_with(" a fix") && commits.lines().count() == 1, "{commits}");
+        // Pulled but not built: the commit in the program decides.
+        git(&here, &["tag", "built"]);
+        git(&here, &["pull", "-q", "--ff-only"]);
+        assert_eq!(new_commits(&here, "HEAD").0, 0);
+        assert_eq!(new_commits(&here, "built").0, 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -43,6 +43,9 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 
+# The program compares this commit with the newest one to find its updates.
+NUXAPPS_COMMIT=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
+export NUXAPPS_COMMIT
 cargo build --release --locked
 
 mkdir -p "$(dirname "$bin")" "$(dirname "$icon")" "$(dirname "$entry")"
