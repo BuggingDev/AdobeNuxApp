@@ -104,6 +104,8 @@ Run it again after `git pull` to update. `./install.sh --remove` takes all three
    Use a licensed Windows installation of each editor.
 2. Choose the Premiere Pro folder or `Set-up.exe`. For After Effects choose its `Support Files`
    folder or a trusted ZIP containing it. Zenity provides the file and folder pickers.
+   You can also drop the After Effects ZIP anywhere in the window: NuxApps recognizes it and offers to install it.
+   Without Premiere Pro, NuxApps offers to install After Effects on its own and takes `--shared` out of its options.
    Leave the per-app install folders distinct and keep `--shared` in the
    NuxFX install options. PremiereNux supplies the Wine prefix and runner.
 3. Close both editors and click **Set up shared** on the **Setup** page. NuxApps reuses working installations,

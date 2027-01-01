@@ -1180,6 +1180,11 @@ pub fn shared_mode(profile: &Profile) -> bool {
         || split_shell_words(&profile.install_options).iter().any(|s| s == "--shared"))
 }
 
+/// The options without one word; the rest stays as it was typed.
+pub fn without_option(options: &str, word: &str) -> String {
+    options.split(' ').filter(|w| *w != word).collect::<Vec<_>>().join(" ")
+}
+
 pub fn installer_options(profile: &Profile) -> Vec<String> {
     let mut args = split_shell_words(&profile.install_options);
     args.retain(|a| a != "--yes" && a != "-y");
@@ -2445,6 +2450,26 @@ pub fn is_font_zip(path: &Path) -> bool {
     path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip"))
 }
 
+/// Which editor a file or folder holds: 0 Premiere Pro, 1 After Effects, none
+/// for plug-ins and everything else. Of a ZIP only the names are read, by
+/// Python because these packages are often ZIP64.
+pub fn editor_package(path: &Path) -> Option<usize> {
+    if path.is_dir() {
+        if path.join("AfterFX.exe").is_file() || path.join("Support Files/AfterFX.exe").is_file() { return Some(1) }
+        return path.join("Adobe Premiere Pro.exe").is_file().then_some(0);
+    }
+    if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) { return None }
+    let out = command("python3").args(["-I", "-c", "import sys, zipfile\nprint('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()).encode('utf-8', 'replace').decode().lower())"])
+        .arg(path).env("PYTHONIOENCODING", "utf-8").output().ok().filter(|o| o.status.success())?;
+    let names = String::from_utf8_lossy(&out.stdout);
+    let has = |file: &str, package: &str| names.lines().any(|n| {
+        let name = n.rsplit('/').next().unwrap_or(n);
+        format!("/{n}").ends_with(file) || name.starts_with(package) && name.ends_with(".zip")
+    });
+    if has("/support files/afterfx.exe", "adobeaftereffects") { Some(1) }
+    else { has("/adobe premiere pro.exe", "adobepremierepro").then_some(0) }
+}
+
 pub const FONT_SOURCES: [&str; 4] = ["Auto", "Google Fonts", "1001 Fonts", "DaFont"];
 
 pub fn font_command(args: &[&str]) -> String {
@@ -2844,6 +2869,41 @@ mod suite_tests {
         fs::create_dir(root.join("wineprefix")).unwrap();
         fs::write(root.join("wineprefix/.nuxfx-shared"), "").unwrap();
         check(1, "archive.rar", false, true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sharing_is_taken_out_of_the_options_alone() {
+        let mut ae = default_profiles().remove(1);
+        ae.config_path = "/nonexistent".into();
+        assert!(shared_mode(&ae));
+        ae.install_options = without_option("--yes --shared --plugins '/a  b/--shared-fx'", "--shared");
+        assert_eq!(ae.install_options, "--yes --plugins '/a  b/--shared-fx'");
+        assert!(!shared_mode(&ae));
+    }
+
+    #[test]
+    fn an_editor_is_not_taken_for_a_plugin() {
+        let root = std::env::temp_dir().join(format!("nuxapps 'editor' {}", std::process::id()));
+        fs::create_dir_all(root.join("AE/Support Files")).unwrap();
+        fs::create_dir_all(root.join("Pack")).unwrap();
+        fs::write(root.join("AE/Support Files/AfterFX.exe"), "MZ").unwrap();
+        fs::write(root.join("Pack/Effect.aex"), "MZ").unwrap();
+        assert_eq!(editor_package(&root.join("AE")), Some(1));
+        assert_eq!(editor_package(&root.join("AE/Support Files")), Some(1));
+        assert_eq!(editor_package(&root.join("Pack")), None);
+        let zip = |members: &[&str]| {
+            let path = root.join("İndirilen 2027.ZIP");
+            let script = "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as z:\n for n in sys.argv[2:]: z.writestr(n, b'MZ')";
+            assert!(Command::new("python3").args(["-I", "-c", script]).arg(&path).args(members).status().unwrap().success());
+            editor_package(&path)
+        };
+        assert_eq!(zip(&["Set-up.exe", "products/AEFT/AdobeAfterEffects27AllTrial.zip"]), Some(1));
+        assert_eq!(zip(&["Support Files/AfterFX.exe"]), Some(1));
+        assert_eq!(zip(&["Set-up.exe", "products/PPRO/AdobePremierePro27AllTrial.zip"]), Some(0));
+        assert_eq!(zip(&["Pack/Effect.aex", "Pack/Set-up.exe", "Pack/ğ.txt"]), None);
+        fs::write(root.join("broken.zip"), "no").unwrap();
+        assert_eq!(editor_package(&root.join("broken.zip")), None);
         fs::remove_dir_all(root).unwrap();
     }
 
