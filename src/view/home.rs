@@ -28,7 +28,7 @@ fn summary() -> String {
     if ui.checking.get() > 0 { return "Looking for updates…".into() }
     let ready = ui.installs.with(|all| all.iter().filter(|i| i.ready).count());
     let updates = match updates_waiting() { 0 => "no new updates found".to_string(), 1 => "1 update".into(), n => format!("{n} updates") };
-    if ready == 0 { "Nothing is installed yet.".into() } else { format!("{ready} installed, {updates}.") }
+    if ready == 0 && updates_waiting() == 0 { "Nothing is installed yet.".into() } else { format!("{ready} installed, {updates}.") }
 }
 
 fn banner() -> impl Widget + 'static {
@@ -74,6 +74,22 @@ fn app_actions(kind: usize) -> impl Widget + 'static {
             out.add_child(button("Set up", icons::ROCKET_LAUNCH_FILL, ButtonVariant::Filled, act(|| app::open_page(Page::Setup))));
         }
         vec![Box::new(out)]
+    })
+}
+
+/// NuxApps itself, only while it has an update or waits for its restart.
+fn own_row() -> impl Widget + 'static {
+    DynamicView::new(|| (ui().own_updates.get(), ui().restart.get()), |(updates, restart)| {
+        if !updates.available && !restart { return Vec::new() }
+        let (title, about) = if *restart { ("NuxApps is updated", "Restart it to use the new version.".to_string()) }
+            else { ("NuxApps has an update", crate::backend::change_summary(&updates.commits)) };
+        let action = if *restart { job_button("Restart", icons::RESTART_ALT, ButtonVariant::Filled, app::restart) }
+            else { job_button("Update NuxApps", icons::UPDATE, ButtonVariant::Filled, app::update_own) };
+        let words = share(row(16.0), 260.0).with_child(app_icon(56.0)).with_child(grow(col(2.0))
+            .with_child(line(title, TypeRole::TitleMedium).with_heading_level(2))
+            .with_child(line(about, TypeRole::BodyMedium)));
+        vec![Box::new(card(FillRole::TertiaryContainer).with_layout_style(full().with_padding(14.0, 14.0, 14.0, 18.0))
+            .with_child(wrap(12.0).with_child(words).with_child(action))) as Box<dyn Widget>]
     })
 }
 
@@ -191,6 +207,7 @@ pub fn build() -> Box<dyn Widget> {
     content.add_child(stage.enter(full(), banner()));
     let mut apps = col(8.0);
     apps.style = apps.style.with_width(FULL);
+    apps.add_child(own_row());
     // The order of the editors never changes, whichever is selected.
     for kind in 0..EDITORS.len() { apps.add_child(stage.enter(full(), app_row(kind))) }
     content.add_child(apps);

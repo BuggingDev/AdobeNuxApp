@@ -262,8 +262,10 @@ const PAGES: [(&str, &str, &str); Page::ALL.len()] = [
     ("Settings", icons::SETTINGS, icons::SETTINGS_FILL),
 ];
 
-/// How many editors have an update.
-pub fn updates_waiting() -> usize { ui().installs.with(|all| all.iter().filter(|i| i.ready && i.updates.available).count()) }
+/// How many programs have an update, NuxApps included.
+pub fn updates_waiting() -> usize {
+    ui().installs.with(|all| all.iter().filter(|i| i.ready && i.updates.available).count()) + usize::from(ui().own_updates.with(|u| u.available))
+}
 
 /// The side menu. Its button leaves only the icons, for narrow windows.
 fn rail() -> Box<dyn Widget> {
@@ -344,6 +346,7 @@ fn commands() -> CommandRegistry {
     add("network", "Turn the editor's internet on or off", EDITOR, icons::WIFI, None, || app::toggle_network(false));
     const CARE: &str = "Install and care";
     add("update", "Update", CARE, icons::UPDATE, ctrl(KeyCode::U), app::update);
+    add("update-nuxapps", "Update NuxApps", CARE, icons::UPDATE, None, app::update_own);
     add("check-updates", "Look for updates", CARE, icons::REFRESH, None, app::check_updates_now);
     add("check", "Check the installation", CARE, icons::STETHOSCOPE, ctrl(KeyCode::D), app::doctor);
     add("shortcuts", "Repair the app menu entries", CARE, icons::BUILD, None, app::fix_shortcuts);

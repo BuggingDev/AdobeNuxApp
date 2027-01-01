@@ -84,6 +84,10 @@ pub struct Ui {
     pub installs: Signal<[Install; 2]>,
     /// Editors whose updates are being looked for.
     pub checking: Signal<usize>,
+    /// New versions of NuxApps itself.
+    pub own_updates: Signal<Updates>,
+    /// A new NuxApps is installed, and this is still the old one.
+    pub restart: Signal<bool>,
     /// Name of the job that runs now.
     pub job: Signal<Option<String>>,
     /// Grows with every job that ended well.
@@ -106,6 +110,7 @@ pub struct Ui {
     pub plugin_status: Signal<String>,
     pub plugin_path: Signal<String>,
     pub font_family: Signal<String>,
+    pub font_status: Signal<String>,
     pub font_source: Signal<&'static str>,
     pub nuxlink: Signal<Option<NuxLink>>,
     pub plugin_filter: Signal<String>,
@@ -197,6 +202,8 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         fields: Fields { repo: text(), home: text(), ext: text(), icon: text(), options: text(), source: text() },
         installs: Signal::new([0, 1].map(|i| first_look(&state.profiles[i]))),
         checking: Signal::new(0),
+        own_updates: Signal::new(Updates::default()),
+        restart: Signal::new(false),
         job: Signal::new(None),
         done: Signal::new(0),
         job_line: text(),
@@ -213,6 +220,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         plugin_status: text(),
         plugin_path: text(),
         font_family: text(),
+        font_status: text(),
         font_source: Signal::new(FONT_SOURCES[0]),
         nuxlink: Signal::new(None),
         plugin_filter: text(),
@@ -245,6 +253,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
 pub fn begin() {
     if let Err(err) = network_helper() { log(&format!("[ERROR] Network helper: {err}")); }
     for profile in with_state(|s| s.profiles.clone()) { check_status(&profile, true) }
+    check_own();
     refresh_desktop();
     page_opened(ui().page.get());
     thread::spawn(monitor);
@@ -408,6 +417,51 @@ pub fn check_updates_now() {
     log("[INFO] checking for updates...");
     save_fields();
     for profile in with_state(|s| s.profiles.clone()) { check_status(&profile, true) }
+    check_own();
+}
+
+// ---- NuxApps itself ----
+
+fn check_own() {
+    if ui().restart.get() { return }
+    let Some(repo) = own_repo() else { return };
+    ui().checking.update(|n| *n += 1);
+    background(move || check_own_updates(&repo), |ui, (count, commits)| {
+        ui.checking.update(|n| *n = n.saturating_sub(1));
+        if count > 0 && ui.own_updates.with(|u| u.commits != commits) {
+            log(&format!("Updates for NuxApps available:\n{}", commits.lines().map(|l| format!("  - {l}\n")).collect::<String>()));
+        }
+        ui.own_updates.set_if_changed(Updates { available: count > 0, count, commits });
+    });
+}
+
+pub fn update_own() {
+    if !idle() { return }
+    if ui().restart.get() { return restart() }
+    if !ui().own_updates.with(|u| u.available) { return toast(Notification::info("No new NuxApps version found.").with_key("own")) }
+    let Some(repo) = own_repo() else { return problem("The NuxApps folder it was built from is gone. Clone it again and run ./install.sh there.") };
+    run_job(save_fields(), "NuxApps update", own_update_command(&repo), After::default(), |code| {
+        if code != 0 { return }
+        batch(|| {
+            ui().own_updates.set(Updates::default());
+            ui().restart.set(true);
+        });
+        confirm(ConfirmRequest::new("Restart NuxApps?", "The new version is installed and starts with the next NuxApps. Open editors stay open.")
+            .with_accept_label("Restart").with_reject_label("Later"), restart);
+    });
+}
+
+/// Only one NuxApps runs at a time, so the new one waits for this one to end.
+pub fn restart() {
+    if !idle() { return }
+    save_fields();
+    let started = command("sh").args(["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"", "nuxapps"])
+        .arg(std::process::id().to_string()).arg(own_program()).process_group(0)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    match started {
+        Ok(_) => on_main(|ctx| ctx.request_exit()),
+        Err(e) => problem(format!("NuxApps did not restart: {e}. Close and open it.")),
+    }
 }
 
 fn refresh_versions(profile: Profile) {
@@ -547,8 +601,16 @@ pub fn queue_log(line: String) {
     });
 }
 
-fn stream(reader: impl Read + Send + 'static) -> thread::JoinHandle<()> {
-    thread::spawn(move || read_stream(reader, |raw| if let Some(line) = clean_line(&raw) { queue_log(line) }))
+fn stream(reader: impl Read + Send + 'static, fonts: bool) -> thread::JoinHandle<()> {
+    thread::spawn(move || read_stream(reader, |raw| {
+        if let Some(line) = clean_line(&raw) {
+            if let Some(status) = line.strip_prefix("[Fonts] ").filter(|_| fonts) {
+                let status = status.to_owned();
+                on_ui(move |ui| ui.font_status.set(status));
+            }
+            queue_log(line);
+        }
+    }))
 }
 
 /// Shows the end of the newest start's log.
@@ -630,7 +692,7 @@ pub fn run_command() {
 
 /// What to look at again after a job.
 #[derive(Clone, Copy, Default)]
-struct After { config: bool, shortcuts: bool, updates: bool }
+struct After { config: bool, shortcuts: bool, updates: bool, fonts: bool }
 
 fn idle() -> bool {
     let running = ui().job.get();
@@ -648,14 +710,20 @@ fn run_job(profile: Profile, label: &str, script: String, after: After, finished
     });
     log(&format!("\n== {} ==", label.to_uppercase()));
     let started = Instant::now();
+    let font_profiles = after.fonts.then(|| with_state(|s| s.profiles.clone()));
     thread::spawn(move || {
         let mut command = stream_bash_command(&["-c", &script], true);
-        if label != SUITE { apply_profile_env(&mut command, &profile); }
+        if let Some(profiles) = font_profiles {
+            if let Err(err) = font_refresh_env(&mut command, &profiles) {
+                command.env_remove("NUX_FONT_NOTIFY");
+                queue_log(format!("[WARN] Live font refresh unavailable: {err}"));
+            }
+        } else if label != SUITE { apply_profile_env(&mut command, &profile); }
         // Its own group, so Stop reaches everything the script started.
         let code = match command.process_group(0).spawn() {
             Ok(mut child) => {
                 JOB_PID.store(child.id(), Ordering::SeqCst);
-                let readers = [child.stdout.take().map(stream), child.stderr.take().map(stream)];
+                let readers = [child.stdout.take().map(|r| stream(r, after.fonts)), child.stderr.take().map(|r| stream(r, false))];
                 let status = child.wait();
                 JOB_PID.store(0, Ordering::SeqCst);
                 for reader in readers.into_iter().flatten() { let _ = reader.join(); }
@@ -681,6 +749,9 @@ fn run_job(profile: Profile, label: &str, script: String, after: After, finished
         on_ui(move |ui| {
             batch(|| {
                 ui.job.set(None);
+                if after.fonts && ui.font_status.get().is_empty() {
+                    ui.font_status.set("Check Activity for installation and refresh details.".into());
+                }
                 if code == 0 { ui.done.update(|n| *n += 1); }
             });
             let message = if text.is_empty() { title } else { format!("{title}. {text}") };
@@ -726,7 +797,7 @@ fn repo_ready(profile: &Profile) -> bool {
     ready
 }
 
-const INSTALLER: After = After { config: true, shortcuts: true, updates: true };
+const INSTALLER: After = After { config: true, shortcuts: true, updates: true, fonts: false };
 
 pub fn update() {
     if !idle() { return }
@@ -1079,7 +1150,16 @@ pub fn download_font() {
     let family = ui().font_family.get().trim().to_string();
     if family.is_empty() { return problem("Enter a font family name or file path.") }
     if let Some(path) = local_font_path(&family) { return install_font_files(vec![path]) }
-    run_job(profile(), &format!("Install {family} for all users"), font_command(&[ui().font_source.get(), &family]), After::default(), |_| {});
+    font_job(&format!("Install {family} for all users"), &[ui().font_source.get(), &family]);
+}
+
+fn font_job(label: &str, args: &[&str]) {
+    ui().font_status.set(String::new());
+    run_job(profile(), label, font_command(args), After { fonts: true, ..After::default() }, |_| {});
+}
+
+pub fn refresh_fonts() {
+    if idle() { font_job("Refresh editor fonts", &["refresh"]); }
 }
 
 /// Keep system-wide installs separate from the selected editor's plug-ins.
@@ -1096,7 +1176,7 @@ pub fn install_font_files(files: Vec<PathBuf>) {
         args.push(path);
     }
     open_page(Page::Fonts);
-    run_job(profile(), "Linux font installation", font_command(&args), After::default(), |_| {});
+    font_job("Linux font installation", &args);
 }
 
 // ---- plug-ins ----

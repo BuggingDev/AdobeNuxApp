@@ -35,7 +35,14 @@ fn download() -> FlexContainer {
 }
 
 pub fn build() -> Box<dyn Widget> {
-    Stage::new().scrolling("Fonts", "Install for all Linux users with administrator approval.", vec![], |stage, content| {
+    let status = ui().font_status;
+    let about = Prop::derived(move || {
+        let result = status.get();
+        if result.is_empty() { "Install for all Linux users with administrator approval.".to_owned() }
+        else { result }
+    });
+    Stage::new().scrolling("Fonts", about,
+        vec![Box::new(job_button("Refresh editors", icons::REFRESH, ButtonVariant::Tonal, app::refresh_fonts))], |stage, content| {
         content.add_child(stage.enter(full(), card(FillRole::PrimaryContainer).with_layout_style(inside()).with_child(local())));
         content.add_child(stage.enter(full(), card(FillRole::ContainerLow).with_layout_style(inside()).with_child(download())));
     })
