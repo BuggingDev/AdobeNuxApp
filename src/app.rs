@@ -734,9 +734,22 @@ pub fn update() {
     if repo_ready(&p) { run_job(p.clone(), "Update", update_command(&p), INSTALLER, |_| {}) }
 }
 
+/// After Effects is set to share Premiere Pro's Wine, and there is none to share.
+fn nothing_to_share(profile: &Profile) -> bool {
+    shared_mode(profile) && !shared_config(profile) && !ui().installs.get()[0].ready
+}
+
 pub fn install() {
     if !idle() { return }
     let p = save_fields();
+    if repo_ready(&p) && nothing_to_share(&p) {
+        let text = format!("Premiere Pro is not installed, so After Effects gets its own Wine in {}. To share one, cancel and install Premiere Pro first.", p.home);
+        return confirm(ConfirmRequest::new("Install After Effects on its own?", text).with_accept_label("Install").with_reject_label("Cancel"), move || {
+            if ui().app.get() != 1 { return }
+            ui().fields.options.set(without_option(&p.install_options, "--shared"));
+            install();
+        });
+    }
     if repo_ready(&p) { run_job(p.clone(), "Install", install_command(&p), INSTALLER, |_| {}) }
 }
 
@@ -1011,10 +1024,43 @@ pub fn files_dropped(files: Vec<PathBuf>) {
     if files.iter().any(|p| is_font(p) || fonts && is_font_zip(p)) {
         return install_font_files(files)
     }
-    open_page(Page::Plugins);
-    let names = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ");
-    confirm(ConfirmRequest::new(format!("Install in {}?", EDITORS[ui().app.get()]), names)
-        .with_accept_label("Install").with_reject_label("Cancel"), move || install_plugins(files));
+    unless_editor(files, |files| {
+        open_page(Page::Plugins);
+        let names = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ");
+        confirm(ConfirmRequest::new(format!("Install in {}?", EDITORS[ui().app.get()]), names)
+            .with_accept_label("Install").with_reject_label("Cancel"), move || install_plugins(files));
+    });
+}
+
+/// Goes on with plug-in packages. An editor's own package goes to its installer instead.
+fn unless_editor(files: Vec<PathBuf>, plugins: impl FnOnce(Vec<PathBuf>) + Send + 'static) {
+    background(move || (files.iter().find_map(|f| Some((editor_package(f)?, f.clone()))), files), move |_, (editor, files)| match editor {
+        None => plugins(files),
+        Some((kind, _)) if files.len() > 1 => problem(format!("One of these is {} itself. Drop it alone, and the plug-ins after it is installed.", EDITORS[kind])),
+        Some((kind, source)) => offer_editor(kind, &source),
+    });
+}
+
+fn offer_editor(kind: usize, source: &Path) {
+    let name = EDITORS[kind];
+    if ui().installs.get()[kind].ready {
+        return toast(Notification::info(format!("This is {name} itself, not a plug-in, and {name} is already installed.")).with_key("editor"))
+    }
+    select_app(kind);
+    open_page(Page::Setup);
+    if kind == 0 && source.is_file() {
+        return problem("This ZIP is Premiere Pro itself, not a plug-in. Extract it, then choose its Set-up.exe here and press Install.")
+    }
+    ui().fields.source.set(source.display().to_string());
+    save_settings();
+    // Install asks by itself then.
+    if !ui().install().repo_missing && nothing_to_share(&profile()) { return install() }
+    let (title, accept, next): (_, _, fn()) = if ui().install().repo_missing { (format!("Get {} first?", APP_NAMES[kind]), "Get it", clone_repo) }
+        else { (format!("Install {name}?"), "Install", install) };
+    let file = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let text = if ui().install().repo_missing { format!("{file} is {name} itself. {} installs it: get it, then press Install on this page.", APP_NAMES[kind]) }
+        else { format!("{file} is {name} itself, not a plug-in. It is installed to {}.", profile().home) };
+    confirm(ConfirmRequest::new(title, text).with_accept_label(accept).with_reject_label("Cancel"), next);
 }
 
 // ---- Linux fonts ----
@@ -1121,7 +1167,7 @@ pub fn install_plugin() {
     let raw = ui().plugin_path.get().trim().to_string();
     if raw.is_empty() { return problem("Choose a plug-in package or folder first.") }
     let path = expand_path(&raw);
-    if is_font(&path) { install_font_files(vec![path]) } else { install_plugins(vec![path]) }
+    if is_font(&path) { install_font_files(vec![path]) } else { unless_editor(vec![path], install_plugins) }
 }
 
 /// `name` is what the user sees, `item` the file or folder the tool removes.
