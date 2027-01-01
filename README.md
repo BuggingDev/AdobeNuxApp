@@ -80,6 +80,7 @@ Connect both editors with one press, see what was sent and what is rendered, and
 Drop a package on the window to install it. Effects, extension panels and scripts are listed and removed in one place. Windows installers can open on your desktop without Xvfb.
 <h3>Install Linux fonts</h3>
 Drop fonts anywhere in the window on X11 or XWayland, or paste a file path in <b>Fonts</b> to install for all users. In <b>Fonts</b>, drop a font ZIP or enter a family name to download it from Google Fonts, 1001 Fonts or DaFont.
+NuxApps asks open PremiereNux and NuxFX editors to refresh their font lists after installation.
 <a href="GUIDE.md#linux-fonts">Font setup and local files</a>
 </td>
 <td width="50%" valign="top">

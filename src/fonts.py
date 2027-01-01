@@ -1,6 +1,7 @@
 """Fetch fonts by family name or stage local files for a system-wide Linux install."""
 
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -177,7 +178,138 @@ def local_files(paths, stage):
     return ROOT / "local"
 
 
+EDITORS = ("Premiere Pro", "After Effects")
+
+
+def open_editors(proc):
+    """Match the editor and its actual prefix. A shared Wine desktop needs one broadcast."""
+    names = ("Adobe Premiere", "AfterFX.exe")
+    targets = {}
+    for pid in proc.iterdir():
+        if not pid.name.isdecimal():
+            continue
+        try:
+            if pid.stat().st_uid != os.getuid():
+                continue
+            name = (pid / "comm").read_text().strip()
+            if name not in names:
+                continue
+            index = names.index(name)
+            fields = (pid / "environ").read_bytes().split(b"\0")
+            current = {k: os.fsdecode(v) for k, _, v in (s.partition(b"=") for s in fields)
+                       if k in (b"WINEPREFIX", b"NUX_NETWORK_MODE")}
+            configured = os.environ.get(f"NUX_FONT_PREFIX_{index}")
+            if not configured or not current.get(b"WINEPREFIX"):
+                continue
+            prefix = Path(configured).resolve(strict=True)
+            if not prefix.samefile(current[b"WINEPREFIX"]):
+                continue
+            mode = current.get(b"NUX_NETWORK_MODE")
+            if mode not in ("online", "offline"):
+                mode = os.environ[f"NUX_FONT_MODE_{index}"]
+            wine = Path(os.environ[f"NUX_FONT_WINE_{index}"])
+            targets.setdefault(prefix, (wine, mode, set()))[2].add(EDITORS[index])
+        except (OSError, UnicodeError, RuntimeError):
+            # The process may have exited between reading its name and its environment.
+            continue
+    return targets
+
+
+def link_font(folder, font):
+    key = hashlib.sha256(os.fsencode(font)).hexdigest()[:24]
+    link = folder / f"NuxApps-{key}{font.suffix}"
+    try:
+        link.symlink_to(font)
+    except FileExistsError:
+        if not link.is_symlink() or link.readlink() != font:
+            raise ValueError(f"Existing font name conflict: {link.name}")
+        # A manual refresh should also wake directory watchers on a retry.
+        with TemporaryDirectory(dir=folder) as staging:
+            replacement = Path(staging) / link.name
+            replacement.symlink_to(font)
+            replacement.replace(link)
+    return link.name
+
+
+def notify_prefix(prefix, wine, mode, files, editors):
+    # Expose the files to applications watching the Windows system font directory.
+    # Keep one copy on Linux and never replace an existing Wine font.
+    folder = prefix / "drive_c/windows/Fonts"
+    if folder.resolve(strict=True) != folder or not (prefix / "system.reg").is_file():
+        raise ValueError("Missing or redirected Windows Fonts directory")
+    paths = []
+    for font in files:
+        name = link_font(folder, font)
+        paths.append("C:\\windows\\Fonts\\" + name)
+
+    env = dict(os.environ, WINEPREFIX=str(prefix), WINE_BIN_DIR=str(wine.parent),
+               PATH=str(wine.parent) + os.pathsep + os.environ["PATH"], WINEDEBUG="-all")
+    mask = sum(1 << i for i, name in enumerate(EDITORS) if name in editors)
+    runner = [os.environ["NUX_FONT_RUN"], mode, wine]
+    command = [*runner, os.environ["NUX_FONT_NOTIFY"], str(mask)]
+    # Bound both the Windows command line and waits for an unresponsive Wine session.
+    for start in range(0, len(paths), 256):
+        try:
+            subprocess.run([*command, *paths[start:start + 256]], env=env, timeout=12,
+                           stdin=subprocess.DEVNULL, check=True)
+        except subprocess.CalledProcessError as error:
+            reasons = {3: "Can't open the Wine font registry", 4: "Windows rejected a font",
+                       5: "Can't register a font in Wine", 9: "Premiere Pro didn't respond",
+                       10: "After Effects didn't respond", 11: "Neither editor responded"}
+            raise ValueError(reasons.get(error.returncode, f"Wine helper exited with {error.returncode}")) from error
+
+    # AE 24.6+ can explicitly poll its shared Adobe Fonts directory. Only
+    # dispatch the fixed script after a running AfterFX window has replied.
+    if "After Effects" in editors and os.environ.get("NUX_FONT_AE"):
+        ae = Path(os.environ["NUX_FONT_AE"])
+        adobe = prefix / "drive_c/Program Files/Common Files/Adobe/Fonts"
+        if adobe.resolve() != adobe or not ae.is_file():
+            raise ValueError("Check the configured After Effects and Adobe Fonts paths")
+        adobe.mkdir(parents=True, exist_ok=True)
+        for font in files:
+            link_font(adobe, font)
+        script = "if (app.fonts && app.fonts.pollForAndPushNonSystemFontFoldersChanges) " \
+                 "{ app.fonts.pollForAndPushNonSystemFontFoldersChanges(); }"
+        subprocess.run([*runner, ae, "-s", script], env=env, cwd=ae.parent, timeout=12,
+                       stdin=subprocess.DEVNULL, check=True)
+        print("Requested an After Effects scan of the Adobe Fonts folder.")
+
+
+def refresh_editors(files, proc=Path("/proc")):
+    if not os.environ.get("NUX_FONT_NOTIFY"):
+        print("[Fonts] Live refresh unavailable. See Activity.")
+        return False
+    targets = open_editors(proc)
+    if not targets:
+        print("[Fonts] No open editor found. Open Premiere Pro or After Effects and try again.")
+        return True
+    errors = []
+    for prefix, (wine, mode, editors) in targets.items():
+        label = " and ".join(sorted(editors))
+        try:
+            notify_prefix(prefix, wine, mode, files, editors)
+            print(f"{label} responded to WM_FONTCHANGE.")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"[WARN] Could not refresh {label}: {error}. Restart the editor if needed.")
+            errors.append(str(error) if isinstance(error, ValueError) else f"Couldn't refresh {label}")
+    if errors:
+        print(f"[Fonts] {errors[0]}. See Activity.")
+        return False
+    names = " and ".join(sorted(name for _, _, editors in targets.values() for name in editors))
+    count = "1 font file" if len(files) == 1 else f"{len(files)} font files"
+    print(f"[Fonts] {count} registered. {names} responded. Reopen the font menu.")
+    return True
+
+
 def install(args):
+    if args == ["refresh"]:
+        fonts = sorted(p for p in ROOT.rglob("*") if p.suffix.lower() in EXTENSIONS
+                       and p.is_file() and not p.is_symlink())
+        if not fonts:
+            raise ValueError("No NuxApps fonts installed yet.")
+        if not refresh_editors(fonts):
+            raise ValueError("Live font refresh unavailable. See Activity for details.")
+        return
     with TemporaryDirectory(prefix="nuxapps-fonts-") as folder:
         stage = Path(folder)
         dest = local_files(args[1:], stage) if args[0] == "files" else family_files(*args, stage)
@@ -196,7 +328,13 @@ def install(args):
         subprocess.run(["pkexec", "/usr/bin/install", "-D", "-m", "0644", "-t", dest, "--", *files],
                        check=True)
         subprocess.run(["fc-cache", "-f", dest], check=True)
-        print("Fonts installed. Restart open applications to use them.")
+        print("Fonts installed for all users.")
+        installed = [dest / p.name for p in files if p.suffix in EXTENSIONS]
+        try:
+            refresh_editors(installed)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"[WARN] Could not check open editors: {error}")
+            print("[Fonts] Installed. Could not check open editors. See Activity.")
 
 
 if __name__ == "__main__":

@@ -110,6 +110,7 @@ pub struct Ui {
     pub plugin_status: Signal<String>,
     pub plugin_path: Signal<String>,
     pub font_family: Signal<String>,
+    pub font_status: Signal<String>,
     pub font_source: Signal<&'static str>,
     pub nuxlink: Signal<Option<NuxLink>>,
     pub plugin_filter: Signal<String>,
@@ -219,6 +220,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         plugin_status: text(),
         plugin_path: text(),
         font_family: text(),
+        font_status: text(),
         font_source: Signal::new(FONT_SOURCES[0]),
         nuxlink: Signal::new(None),
         plugin_filter: text(),
@@ -599,8 +601,16 @@ pub fn queue_log(line: String) {
     });
 }
 
-fn stream(reader: impl Read + Send + 'static) -> thread::JoinHandle<()> {
-    thread::spawn(move || read_stream(reader, |raw| if let Some(line) = clean_line(&raw) { queue_log(line) }))
+fn stream(reader: impl Read + Send + 'static, fonts: bool) -> thread::JoinHandle<()> {
+    thread::spawn(move || read_stream(reader, |raw| {
+        if let Some(line) = clean_line(&raw) {
+            if let Some(status) = line.strip_prefix("[Fonts] ").filter(|_| fonts) {
+                let status = status.to_owned();
+                on_ui(move |ui| ui.font_status.set(status));
+            }
+            queue_log(line);
+        }
+    }))
 }
 
 /// Shows the end of the newest start's log.
@@ -682,7 +692,7 @@ pub fn run_command() {
 
 /// What to look at again after a job.
 #[derive(Clone, Copy, Default)]
-struct After { config: bool, shortcuts: bool, updates: bool }
+struct After { config: bool, shortcuts: bool, updates: bool, fonts: bool }
 
 fn idle() -> bool {
     let running = ui().job.get();
@@ -700,14 +710,20 @@ fn run_job(profile: Profile, label: &str, script: String, after: After, finished
     });
     log(&format!("\n== {} ==", label.to_uppercase()));
     let started = Instant::now();
+    let font_profiles = after.fonts.then(|| with_state(|s| s.profiles.clone()));
     thread::spawn(move || {
         let mut command = stream_bash_command(&["-c", &script], true);
-        if label != SUITE { apply_profile_env(&mut command, &profile); }
+        if let Some(profiles) = font_profiles {
+            if let Err(err) = font_refresh_env(&mut command, &profiles) {
+                command.env_remove("NUX_FONT_NOTIFY");
+                queue_log(format!("[WARN] Live font refresh unavailable: {err}"));
+            }
+        } else if label != SUITE { apply_profile_env(&mut command, &profile); }
         // Its own group, so Stop reaches everything the script started.
         let code = match command.process_group(0).spawn() {
             Ok(mut child) => {
                 JOB_PID.store(child.id(), Ordering::SeqCst);
-                let readers = [child.stdout.take().map(stream), child.stderr.take().map(stream)];
+                let readers = [child.stdout.take().map(|r| stream(r, after.fonts)), child.stderr.take().map(|r| stream(r, false))];
                 let status = child.wait();
                 JOB_PID.store(0, Ordering::SeqCst);
                 for reader in readers.into_iter().flatten() { let _ = reader.join(); }
@@ -733,6 +749,9 @@ fn run_job(profile: Profile, label: &str, script: String, after: After, finished
         on_ui(move |ui| {
             batch(|| {
                 ui.job.set(None);
+                if after.fonts && ui.font_status.get().is_empty() {
+                    ui.font_status.set("Check Activity for installation and refresh details.".into());
+                }
                 if code == 0 { ui.done.update(|n| *n += 1); }
             });
             let message = if text.is_empty() { title } else { format!("{title}. {text}") };
@@ -778,7 +797,7 @@ fn repo_ready(profile: &Profile) -> bool {
     ready
 }
 
-const INSTALLER: After = After { config: true, shortcuts: true, updates: true };
+const INSTALLER: After = After { config: true, shortcuts: true, updates: true, fonts: false };
 
 pub fn update() {
     if !idle() { return }
@@ -1131,7 +1150,16 @@ pub fn download_font() {
     let family = ui().font_family.get().trim().to_string();
     if family.is_empty() { return problem("Enter a font family name or file path.") }
     if let Some(path) = local_font_path(&family) { return install_font_files(vec![path]) }
-    run_job(profile(), &format!("Install {family} for all users"), font_command(&[ui().font_source.get(), &family]), After::default(), |_| {});
+    font_job(&format!("Install {family} for all users"), &[ui().font_source.get(), &family]);
+}
+
+fn font_job(label: &str, args: &[&str]) {
+    ui().font_status.set(String::new());
+    run_job(profile(), label, font_command(args), After { fonts: true, ..After::default() }, |_| {});
+}
+
+pub fn refresh_fonts() {
+    if idle() { font_job("Refresh editor fonts", &["refresh"]); }
 }
 
 /// Keep system-wide installs separate from the selected editor's plug-ins.
@@ -1148,7 +1176,7 @@ pub fn install_font_files(files: Vec<PathBuf>) {
         args.push(path);
     }
     open_page(Page::Fonts);
-    run_job(profile(), "Linux font installation", font_command(&args), After::default(), |_| {});
+    font_job("Linux font installation", &args);
 }
 
 // ---- plug-ins ----

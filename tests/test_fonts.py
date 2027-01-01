@@ -1,5 +1,6 @@
 """Offline checks for the embedded font installer. No privilege prompt or network."""
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -89,10 +90,23 @@ class Fonts(unittest.TestCase):
             return run(args, **kwargs)
 
         with patch.object(fonts, "ROOT", dest), patch.object(subprocess, "run", unprivileged), \
-                patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.stage / "cache")}):
+                patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.stage / "cache")}), \
+                patch.object(fonts, "refresh_editors", return_value=False) as refresh:
             fonts.install(["files", sample])
+            refresh.assert_called_once_with([next((dest / "local").iterdir())])
         self.assertEqual(commands, ["fc-scan", "pkexec", "fc-cache"])
         self.assertEqual(next((dest / "local").iterdir()).read_bytes(), Path(sample).read_bytes())
+
+    def test_cancelled_install_does_not_refresh_editors(self):
+        source = self.stage / "Example.otf"
+        source.write_bytes(b"OTTOdata")
+        scan = subprocess.CompletedProcess(["fc-scan"], 0, stdout="Example\n")
+        denied = subprocess.CalledProcessError(126, ["pkexec"])
+        with patch.object(subprocess, "run", side_effect=[scan, denied]), \
+                patch.object(fonts, "refresh_editors") as refresh:
+            with self.assertRaises(subprocess.CalledProcessError):
+                fonts.install(["files", str(source)])
+            refresh.assert_not_called()
 
     def test_invalid_sfnt_rejected_by_fontconfig(self):
         source = self.stage / "fake.otf"
@@ -102,3 +116,114 @@ class Fonts(unittest.TestCase):
                 fonts.install(["files", str(source)])
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0][0], "fc-scan")
+
+
+class LiveFontRefresh(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        self.font = self.root / "New Font.ttf"
+        self.font.write_bytes(b"font")
+        self.env = patch.dict("os.environ", {"NUX_FONT_RUN": "nux-run", "NUX_FONT_NOTIFY": "font-change.exe"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def editor(self, index, name, running=True, mode="offline"):
+        prefix = self.root / name
+        (prefix / "drive_c/windows/Fonts").mkdir(parents=True, exist_ok=True)
+        (prefix / "system.reg").touch()
+        os.environ[f"NUX_FONT_PREFIX_{index}"] = str(prefix)
+        os.environ[f"NUX_FONT_WINE_{index}"] = str(prefix / "runner/bin/wine")
+        os.environ[f"NUX_FONT_MODE_{index}"] = "online"
+        if running:
+            pid = self.proc / str(101 + index)
+            pid.mkdir()
+            (pid / "comm").write_text(("Adobe Premiere \n", "AfterFX.exe\n")[index])
+            (pid / "environ").write_bytes(f"WINEPREFIX={prefix}\0NUX_NETWORK_MODE={mode}\0".encode())
+        return prefix
+
+    def test_shared_editors_get_one_refresh_and_keep_the_session_mode(self):
+        prefix = self.editor(0, "shared")
+        self.editor(1, "shared")
+        with patch.object(subprocess, "run") as run:
+            self.assertTrue(fonts.refresh_editors([self.font], self.proc))
+            run.assert_called_once()
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[:4], ["nux-run", "offline", prefix / "runner/bin/wine", "font-change.exe"])
+            self.assertEqual(run.call_args.kwargs["env"]["WINEPREFIX"], str(prefix))
+            link = next((prefix / "drive_c/windows/Fonts").iterdir())
+            self.assertEqual(cmd[4], "3")
+            self.assertEqual(cmd[5], "C:\\windows\\Fonts\\" + link.name)
+            self.assertTrue(link.samefile(self.font))
+            inode = link.lstat().st_ino
+            self.assertTrue(fonts.refresh_editors([self.font], self.proc))
+            self.assertEqual(list(link.parent.iterdir()), [link])
+            self.assertNotEqual(inode, link.lstat().st_ino)
+
+    def test_after_effects_scans_shared_adobe_fonts_after_reply(self):
+        prefix = self.editor(1, "AE")
+        ae = prefix / "AfterFX.exe"
+        ae.touch()
+        os.environ["NUX_FONT_AE"] = str(ae)
+        with patch.object(subprocess, "run") as run:
+            self.assertTrue(fonts.refresh_editors([self.font], self.proc))
+            register, poll = run.call_args_list
+            self.assertEqual(register.args[0][4], "2")
+            self.assertEqual(poll.args[0][:3], register.args[0][:3])
+            self.assertEqual(poll.args[0][3:5], [ae, "-s"])
+            self.assertIn("app.fonts.pollForAndPushNonSystemFontFoldersChanges()", poll.args[0][5])
+            adobe = prefix / "drive_c/Program Files/Common Files/Adobe/Fonts"
+            self.assertTrue(next(adobe.iterdir()).samefile(self.font))
+
+    def test_no_script_or_success_if_an_editor_did_not_respond(self):
+        self.editor(0, "shared")
+        self.editor(1, "shared")
+        os.environ["NUX_FONT_AE"] = "AfterFX.exe"
+        with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(10, ["wine"])) as run, \
+                patch("builtins.print") as log:
+            self.assertFalse(fonts.refresh_editors([self.font], self.proc))
+            run.assert_called_once()
+            self.assertIn("After Effects didn't respond", log.call_args.args[0])
+
+    def test_separate_prefixes_are_independent_after_a_timeout(self):
+        premiere = self.editor(0, "premiere")
+        ae = self.editor(1, "after effects")
+        with patch.object(subprocess, "run", side_effect=[subprocess.TimeoutExpired("wine", 12), None]) as run:
+            self.assertFalse(fonts.refresh_editors([self.font], self.proc))
+            self.assertEqual({call.kwargs["env"]["WINEPREFIX"] for call in run.call_args_list},
+                             {str(premiere), str(ae)})
+
+    def test_other_prefix_and_closed_editor_are_not_started(self):
+        self.editor(0, "other")
+        self.editor(0, "configured", running=False)
+        self.editor(1, "closed", running=False)
+        with patch.object(subprocess, "run") as run:
+            self.assertTrue(fonts.refresh_editors([self.font], self.proc))
+            run.assert_not_called()
+        self.assertFalse(list(self.root.rglob("NuxApps-*")))
+
+    def test_existing_windows_fonts_are_not_replaced(self):
+        prefix = self.editor(1, "ae")
+        with patch.object(subprocess, "run") as run:
+            fonts.refresh_editors([self.font], self.proc)
+            link = next((prefix / "drive_c/windows/Fonts").iterdir())
+            link.unlink()
+            link.write_bytes(b"existing")
+            self.assertFalse(fonts.refresh_editors([self.font], self.proc))
+            run.assert_called_once()
+            self.assertEqual(link.read_bytes(), b"existing")
+
+    def test_manual_refresh_uses_installed_fonts_without_admin_prompt(self):
+        managed = self.root / "nuxapps"
+        managed.mkdir()
+        installed = managed / "Salomon.ttf"
+        installed.touch()
+        (managed / "OFL.txt").touch()
+        with patch.object(fonts, "ROOT", managed), patch.object(fonts, "refresh_editors") as refresh, \
+                patch.object(subprocess, "run") as run:
+            fonts.install(["refresh"])
+            refresh.assert_called_once_with([installed])
+            run.assert_not_called()

@@ -393,15 +393,18 @@ pub fn network_role(exe: &Path) -> usize {
 }
 
 pub fn network_helper() -> std::io::Result<PathBuf> {
+    bundled_helper("nux-run", include_bytes!(concat!(env!("OUT_DIR"), "/nux-run")))
+}
+
+fn bundled_helper(name: &str, contents: &[u8]) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
-    static BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nux-run"));
     let dir = PathBuf::from(home_dir()).join(".local/share/nuxapps");
-    let helper = dir.join("nux-run");
-    if fs::read(&helper).is_ok_and(|bytes| bytes == BYTES) { return Ok(helper); }
+    let helper = dir.join(name);
+    if fs::read(&helper).is_ok_and(|bytes| bytes == contents) { return Ok(helper); }
     fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!(".nux-run-{}", std::process::id()));
+    let tmp = dir.join(format!(".{name}-{}", std::process::id()));
     let mut out = fs::OpenOptions::new().create_new(true).write(true).mode(0o755).open(&tmp)?;
-    out.write_all(BYTES)?;
+    out.write_all(contents)?;
     drop(out);
     fs::rename(&tmp, &helper)?;
     Ok(helper)
@@ -2492,6 +2495,28 @@ pub fn editor_package(path: &Path) -> Option<usize> {
 }
 
 pub const FONT_SOURCES: [&str; 4] = ["Auto", "Google Fonts", "1001 Fonts", "DaFont"];
+
+/// Pass both editors' configured runners to the installer. It checks which
+/// prefixes are still active after the download and the administrator prompt.
+pub fn font_refresh_env(cmd: &mut Command, profiles: &[Profile]) -> std::io::Result<()> {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/font-change.exe"));
+    if bytes.is_empty() { return Err(std::io::Error::other("No Windows font helper in this build")) }
+    cmd.env("NUX_FONT_NOTIFY", bundled_helper("font-change.exe", bytes)?)
+        .env("NUX_FONT_RUN", network_helper()?);
+    for p in profiles {
+        let cfg = read_config_values(p);
+        let prefix = effective_prefix(p, &cfg);
+        let home = effective_home(p, &cfg);
+        let runner = effective_runner(p, &cfg, &home);
+        if p.kind == 1 {
+            cmd.env("NUX_FONT_AE", config_path_value(&cfg, "AE_DIR", home.join("AE")).join("AfterFX.exe"));
+        }
+        cmd.env(format!("NUX_FONT_PREFIX_{}", p.kind), &prefix)
+            .env(format!("NUX_FONT_WINE_{}", p.kind), runner.join("wine"))
+            .env(format!("NUX_FONT_MODE_{}", p.kind), network_mode(&prefix, p.kind));
+    }
+    Ok(())
+}
 
 pub fn font_command(args: &[&str]) -> String {
     let args = args.iter().map(|s| shq(s)).collect::<Vec<_>>().join(" ");

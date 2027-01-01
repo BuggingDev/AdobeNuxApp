@@ -71,7 +71,19 @@ Drop plug-ins and fonts separately. Check the font license before using it in a 
 This feature needs Python 3, Fontconfig (`fc-scan` and `fc-cache`), GNU `install` and a working
 Polkit authentication agent with `pkexec`. NuxApps checks the files before asking for administrator
 approval to copy them into `/usr/local/share/fonts/nuxapps/`. The fonts are available to all Linux users
-regardless of the selected editor. Restart open applications to pick them up.
+regardless of the selected editor.
+
+After installation, NuxApps links the files into the Windows Fonts folder and registers them in
+each active Wine prefix. It sends a font change message to each open editor. If After Effects
+responds, NuxApps also links the fonts under `C:\Program Files\Common Files\Adobe\Fonts` and
+asks [After Effects 24.6 or later to rescan that folder](https://ae-scripting.docsforadobe.dev/text/fontsobject/#fontsobjectpollforandpushnonsystemfontfolderschanges).
+Editors that share a prefix use the same Linux files.
+
+For fonts you installed earlier with NuxApps, open the editor and click **Fonts > Refresh editors**.
+This reuses the installed files without another download or administrator prompt. The **Fonts** page
+shows which editors responded to the notification. Reopen the editor's font menu to check the list.
+If a font is missing, check **Activity** for errors. Some editors cache the list until you restart them.
+Building live refresh requires an x86-64 compiler and GNU `ld` with `i386pep` support.
 
 ## Setup fields
 
