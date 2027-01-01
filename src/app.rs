@@ -33,10 +33,10 @@ const LOG_LIMIT: usize = 5000;
 const HISTORY: usize = 40;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Page { #[default] Home, Plugins, NuxLink, Activity, Config, Setup, Settings }
+pub enum Page { #[default] Home, Plugins, Fonts, NuxLink, Activity, Config, Setup, Settings }
 
 impl Page {
-    pub const ALL: [Page; 7] = [Page::Home, Page::Plugins, Page::NuxLink, Page::Activity, Page::Config, Page::Setup, Page::Settings];
+    pub const ALL: [Page; 8] = [Page::Home, Page::Plugins, Page::Fonts, Page::NuxLink, Page::Activity, Page::Config, Page::Setup, Page::Settings];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +105,8 @@ pub struct Ui {
     pub inventory: Signal<Option<Rc<PluginInventory>>>,
     pub plugin_status: Signal<String>,
     pub plugin_path: Signal<String>,
+    pub font_family: Signal<String>,
+    pub font_source: Signal<&'static str>,
     pub nuxlink: Signal<Option<NuxLink>>,
     pub plugin_filter: Signal<String>,
     pub program: Signal<String>,
@@ -210,6 +212,8 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         inventory: Signal::new(None),
         plugin_status: text(),
         plugin_path: text(),
+        font_family: text(),
+        font_source: Signal::new(FONT_SOURCES[0]),
         nuxlink: Signal::new(None),
         plugin_filter: text(),
         program: text(),
@@ -1001,6 +1005,54 @@ pub fn reload_config() {
     log(&format!("[RELOADED] {}", p.config_path));
 }
 
+pub fn files_dropped(files: Vec<PathBuf>) {
+    if files.is_empty() { return }
+    let fonts = ui().page.get() == Page::Fonts;
+    if files.iter().any(|p| is_font(p) || fonts && is_font_zip(p)) {
+        return install_font_files(files)
+    }
+    open_page(Page::Plugins);
+    let names = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ");
+    confirm(ConfirmRequest::new(format!("Install in {}?", EDITORS[ui().app.get()]), names)
+        .with_accept_label("Install").with_reject_label("Cancel"), move || install_plugins(files));
+}
+
+// ---- Linux fonts ----
+
+fn local_font_path(input: &str) -> Option<PathBuf> {
+    let value = input.trim().trim_matches(['\'', '"']);
+    if let Some(uri) = value.strip_prefix("file://") {
+        return Some(PathBuf::from(system::percent_decoded(uri)));
+    }
+    let path = expand_path(value);
+    (value.contains('/') || is_font(&path) || is_font_zip(&path)).then_some(path)
+}
+
+pub fn download_font() {
+    if !idle() { return }
+    let family = ui().font_family.get().trim().to_string();
+    if family.is_empty() { return problem("Enter a font family name or file path.") }
+    if let Some(path) = local_font_path(&family) { return install_font_files(vec![path]) }
+    run_job(profile(), &format!("Install {family} for all users"), font_command(&[ui().font_source.get(), &family]), After::default(), |_| {});
+}
+
+/// Keep system-wide installs separate from the selected editor's plug-ins.
+pub fn install_font_files(files: Vec<PathBuf>) {
+    if files.is_empty() || !idle() { return }
+    // A ZIP on any other page belongs to the plug-in installer.
+    let allow_zip = ui().page.get() == Page::Fonts;
+    let mut args = vec!["files"];
+    for file in &files {
+        if !(is_font(file) || allow_zip && is_font_zip(file)) {
+            return problem("Drop TTF, OTF or TTC files together. Use Fonts for font ZIPs and Plug-ins for plug-in packages.")
+        }
+        let Some(path) = file.to_str() else { return problem("Use UTF-8 filenames for fonts.") };
+        args.push(path);
+    }
+    open_page(Page::Fonts);
+    run_job(profile(), "Linux font installation", font_command(&args), After::default(), |_| {});
+}
+
 // ---- plug-ins ----
 
 pub fn scan_plugins(again: bool) {
@@ -1015,8 +1067,10 @@ pub fn scan_plugins(again: bool) {
     });
 }
 
-fn influx_tool() -> Result<String, String> {
-    let tool = with_state(|s| expand_path(&s.profiles[0].repo_path)).join("scripts/influx.py");
+fn premiere_repo() -> PathBuf { with_state(|s| expand_path(&s.profiles[0].repo_path)) }
+
+fn influx_tool(repo: &Path) -> Result<String, String> {
+    let tool = repo.join("scripts/influx.py");
     if tool.is_file() { Ok(format!("python3 -IB {} --prefix \"$WINEPREFIX\"", shq(&tool.to_string_lossy()))) }
         else { Err("Update the PremiereNux repository for Influx.".into()) }
 }
@@ -1026,35 +1080,48 @@ fn plugin_script(profile: &Profile) -> Result<String, String> {
         .ok_or_else(|| "install_plugin.sh not found. Run Install first.".into())
 }
 
-fn install_step(profile: &Profile, source: &Path) -> Result<String, String> {
+fn install_step(profile: &Profile, repo: &Path, source: &Path) -> Result<String, String> {
     let influx = source.file_name().is_some_and(|v| v.to_string_lossy().to_ascii_lowercase().starts_with("influx"))
         || source.join("InfluxAdobe.prm").is_file();
-    let path = shq(&source.to_string_lossy());
-    if influx { Ok(format!("{} --install {path}", influx_tool()?)) } else { Ok(format!("{} {path}", plugin_script(profile)?)) }
+    if influx { Ok(format!("{} --install {}", influx_tool(repo)?, shq(&source.to_string_lossy()))) }
+    else { Ok(plugin_install_command(profile, &plugin_script(profile)?, source)) }
+}
+
+fn plugin_steps(profile: &Profile, repo: &Path, sources: &[PathBuf]) -> Result<String, String> {
+    let mut steps = Vec::new();
+    for source in sources {
+        if !source.exists() { return Err(format!("Plug-in source not found: {}", source.display())) }
+        steps.push(install_step(profile, repo, source)?);
+    }
+    let script = if steps.len() == 1 { steps.remove(0) } else {
+        let runs: String = steps.iter().zip(sources)
+            .map(|(step, source)| format!("printf '\\n%s\\n' {}\n{step} || failed=1\n", shq(&format!("[RUN] {}", source.display())))).collect();
+        format!("failed=0\n{runs}exit $failed")
+    };
+    Ok(script)
 }
 
 /// Installs plug-in packages one after another; a failure does not stop the rest.
 pub fn install_plugins(sources: Vec<PathBuf>) {
-    if !idle() { return }
+    if sources.is_empty() || !idle() { return }
     let p = save_fields();
-    let mut steps = Vec::new();
-    for source in &sources {
-        if !source.exists() { return problem(format!("Plug-in source not found: {}", source.display())) }
-        match install_step(&p, source) { Ok(step) => steps.push(step), Err(e) => return problem(e) }
-    }
-    let script = if steps.len() == 1 { steps.remove(0) } else {
-        let runs: String = steps.iter().zip(&sources)
-            .map(|(step, source)| format!("printf '\\n%s\\n' {}\n{step} || failed=1\n", shq(&format!("[RUN] {}", source.display())))).collect();
-        format!("failed=0\n{runs}exit $failed")
-    };
+    let repo = premiere_repo();
     let label = if sources.len() == 1 { "Plug-in install".into() } else { format!("Install of {} plug-ins", sources.len()) };
-    run_job(p, &label, script, After::default(), |code| if code == 0 { ui().plugin_path.set(String::new()) });
+    background(move || (plugin_steps(&p, &repo, &sources), p), move |_, (result, p)| {
+        let script = match result { Ok(script) => script, Err(e) => return problem(e) };
+        if !idle() { return }
+        let kind = p.kind;
+        run_job(p, &label, script, After::default(), move |code| {
+            if code == 0 && ui().app.get() == kind { ui().plugin_path.set(String::new()) }
+        });
+    });
 }
 
 pub fn install_plugin() {
     let raw = ui().plugin_path.get().trim().to_string();
     if raw.is_empty() { return problem("Choose a plug-in package or folder first.") }
-    install_plugins(vec![expand_path(&raw)]);
+    let path = expand_path(&raw);
+    if is_font(&path) { install_font_files(vec![path]) } else { install_plugins(vec![path]) }
 }
 
 /// `name` is what the user sees, `item` the file or folder the tool removes.
@@ -1062,7 +1129,7 @@ pub fn remove_plugin(name: &str, item: &str) {
     if !idle() { return }
     let p = save_fields();
     let influx = item.eq_ignore_ascii_case("autokroma influx");
-    let script = if influx { influx_tool().map(|t| format!("{t} --remove")) }
+    let script = if influx { influx_tool(&premiere_repo()).map(|t| format!("{t} --remove")) }
         else { plugin_script(&p).map(|t| format!("{t} --remove {}", shq(item))) };
     match script {
         Ok(script) => confirm(ConfirmRequest::new(format!("Remove {name}?"), format!("The plug-in is removed from {}.", EDITORS[p.kind]))
@@ -1290,7 +1357,7 @@ pub fn uninstall_plugin_app(app: &PluginApp) {
 
 /// What the file dialog fills in.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Pick { Source, SourceFolder, Plugin, PluginFolder, Influx }
+pub enum Pick { Source, SourceFolder, Plugin, PluginFolder, Influx, Fonts }
 
 pub fn pick(what: Pick) {
     let kind = ui().app.get();
@@ -1301,16 +1368,18 @@ pub fn pick(what: Pick) {
             Pick::Source => { dialog.arg(if kind == 1 { "--file-filter=*.zip *.ZIP" } else { "--file-filter=*.exe *.EXE" }); }
             Pick::SourceFolder | Pick::PluginFolder => { dialog.arg("--directory"); }
             Pick::Influx => { dialog.arg("--file-filter=*.zip *.ZIP *.7z *.rar *.exe"); }
+            Pick::Fonts => { dialog.args(["--multiple", "--separator=\n", "--file-filter=*.ttf *.TTF *.otf *.OTF *.ttc *.TTC *.zip *.ZIP"]); }
             Pick::Plugin => {}
         }
         dialog.output()
     }, move |ui, result| match result {
-        Ok(out) if out.status.success() && ui.app.get() == kind => {
+        Ok(out) if out.status.success() && (what == Pick::Fonts || ui.app.get() == kind) => {
             let path = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
             match what {
                 Pick::Source | Pick::SourceFolder => { ui.fields.source.set(path); save_fields(); }
                 Pick::Plugin | Pick::PluginFolder => ui.plugin_path.set(path),
                 Pick::Influx => install_influx(&path),
+                Pick::Fonts => install_font_files(path.lines().map(PathBuf::from).collect()),
             }
         }
         Err(e) => problem(format!("The file dialog (zenity) did not start: {e}. Paste a path instead.")),
@@ -1398,4 +1467,18 @@ pub fn may_close() -> bool {
 
 pub fn on_main(f: impl FnOnce(&mut dyn MainContext) + Send + 'static) {
     if let Some(handle) = HANDLE.get() { let _ = handle.post(f); }
+}
+
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn local_font_paths_do_not_go_to_download_sites() {
+        let path = PathBuf::from("/home/user/İndirilenler/My Font.ttf");
+        assert_eq!(local_font_path("file:///home/user/%C4%B0ndirilenler/My%20Font.ttf"), Some(path.clone()));
+        assert_eq!(local_font_path("'/home/user/İndirilenler/My Font.ttf'"), Some(path));
+        assert_eq!(local_font_path("Open Sans"), None);
+    }
 }

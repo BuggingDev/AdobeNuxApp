@@ -1876,6 +1876,7 @@ dependencies = [
  "image",
  "iron-engine-ui",
  "iron-engine-winit",
+ "x11rb",
 ]
 
 [[package]]

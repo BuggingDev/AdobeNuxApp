@@ -6,6 +6,7 @@
 
 mod activity;
 mod config;
+mod fonts;
 mod home;
 mod nuxlink;
 mod plugins;
@@ -241,6 +242,7 @@ fn page_view(page: Page) -> Box<dyn Widget> {
     match page {
         Page::Home => home::build(),
         Page::Plugins => plugins::build(),
+        Page::Fonts => fonts::build(),
         Page::NuxLink => nuxlink::build(),
         Page::Activity => activity::build(),
         Page::Config => config::build(),
@@ -249,9 +251,10 @@ fn page_view(page: Page) -> Box<dyn Widget> {
     }
 }
 
-const PAGES: [(&str, &str, &str); 7] = [
+const PAGES: [(&str, &str, &str); Page::ALL.len()] = [
     ("Apps", icons::APPS, icons::APPS_FILL),
     ("Plug-ins", icons::EXTENSION, icons::EXTENSION_FILL),
+    ("Fonts", icons::FONT_DOWNLOAD, icons::FONT_DOWNLOAD_FILL),
     ("NuxLink", icons::LINK, icons::LINK),
     ("Activity", icons::TERMINAL, icons::TERMINAL_FILL),
     ("Options", icons::TUNE, icons::TUNE),
@@ -332,6 +335,7 @@ fn commands() -> CommandRegistry {
     add("options", "Options", GO, icons::TUNE, alt(KeyCode::Digit5), || app::open_page(Page::Config));
     add("setup", "Setup", GO, icons::DEPLOYED_CODE, alt(KeyCode::Digit6), || app::open_page(Page::Setup));
     add("settings", "Settings", GO, icons::SETTINGS, alt(KeyCode::Digit7), || app::open_page(Page::Settings));
+    add("fonts", "Fonts", GO, icons::FONT_DOWNLOAD, alt(KeyCode::Digit8), || app::open_page(Page::Fonts));
     const EDITOR: &str = "Editor";
     add("launch", "Launch the editor", EDITOR, icons::PLAY_ARROW, ctrl(KeyCode::Enter), app::launch);
     add("switch", "Switch between Premiere Pro and After Effects", EDITOR, icons::SWAP_HORIZ, ctrl(KeyCode::E), || app::select_app(1 - ui().app.get()));
@@ -380,14 +384,9 @@ pub fn root() -> impl Widget + 'static {
     shell.add_child(title_bar());
     shell.add_child(body);
 
-    let drop = FileDropTarget::new(shell).with_on_drop(|batch, _| {
-        let files = batch.paths();
-        if files.is_empty() { return }
-        app::open_page(Page::Plugins);
-        let names = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
-        app::confirm(ConfirmRequest::new(format!("Install in {}?", EDITORS[ui().app.get()]), names)
-            .with_accept_label("Install").with_reject_label("Cancel"), move || app::install_plugins(files));
-    });
+    // Keep the hover highlight. The window receives the whole drop once,
+    // even when a child widget is under the pointer.
+    let drop = FileDropTarget::new(shell);
     let hosted = Md3DialogHost::new(Md3ToastHost::new(app::toasts().clone(), drop), app::dialogs());
     let palette = Md3CommandPalette::new(hosted, commands());
     PALETTE.set(Some(palette.controller().clone()));

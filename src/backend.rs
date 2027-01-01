@@ -16,9 +16,14 @@ use std::sync::atomic::AtomicU64;
 static OWN_ENV: OnceLock<Vec<(&'static str, Option<OsString>)>> = OnceLock::new();
 
 /// Sets `vars` for this process only. Call first thing in `main`.
-pub fn set_own_env(vars: &[(&'static str, &str)]) {
-    let saved = vars.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect();
+pub fn set_own_env(vars: &[(&'static str, &str)], unset: &[&'static str]) {
+    let saved = vars.iter().map(|(name, _)| *name).chain(unset.iter().copied())
+        .map(|name| (name, std::env::var_os(name))).collect();
     if OWN_ENV.set(saved).is_err() { return; }
+    for name in unset {
+        // SAFETY: called at the start of main before any thread starts.
+        unsafe { std::env::remove_var(name) };
+    }
     for (name, value) in vars {
         if std::env::var_os(name).is_none() {
             // SAFETY: called at the start of `main`, before any other thread exists.
@@ -2431,6 +2436,38 @@ pub fn resolve_prefix_program(profile: &Profile, input: &str) -> Result<PathBuf,
     ))
 }
 
+pub fn is_font(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|ext|
+        ["ttf", "otf", "ttc"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+}
+
+pub fn is_font_zip(path: &Path) -> bool {
+    path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+}
+
+pub const FONT_SOURCES: [&str; 4] = ["Auto", "Google Fonts", "1001 Fonts", "DaFont"];
+
+pub fn font_command(args: &[&str]) -> String {
+    let args = args.iter().map(|s| shq(s)).collect::<Vec<_>>().join(" ");
+    format!("python3 -IBu -c {} {args}", shq(include_str!("fonts.py")))
+}
+
+/// PremiereNux uses Xvfb only for unattended Windows setup. NuxFX dispatches
+/// shared installers by their first argument, so the package must come first.
+pub fn plugin_install_command(profile: &Profile, tool: &str, source: &Path) -> String {
+    let install = format!("{tool} {}", shq(&source.to_string_lossy()));
+    let ext = source.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "exe" | "msi" | "rar" | "7z" | "zip") { return install }
+    if profile.kind == 1 {
+        // NuxFX handles ZIP itself and its own parser has no --interactive option.
+        if ext == "zip" { return install }
+        let cfg = read_config_values(profile);
+        if cfg.get("AEGNUX_SHARED").is_none_or(|v| v.trim_matches(['\'', '"']) != "1")
+            && !effective_prefix(profile, &cfg).join(".nuxfx-shared").is_file() { return install }
+    }
+    format!("if command -v Xvfb >/dev/null; then {install}; else {install} --interactive; fi")
+}
+
 pub fn plugin_tool_path(profile: &Profile) -> Option<PathBuf> {
     let home_script = effective_home(profile, &read_config_values(profile)).join("scripts/install_plugin.sh");
     if home_script.is_file() {
@@ -2777,6 +2814,44 @@ pub fn last_launch_detail(path: &Path, from: u64) -> String {
 #[cfg(test)]
 mod suite_tests {
     use super::*;
+
+    #[test]
+    fn installers_use_the_desktop_only_when_needed() {
+        let mut profiles = default_profiles();
+        let root = std::env::temp_dir().join(format!("nuxapps-plugins-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let config = root.join("ae.conf");
+        profiles[1].config_path = config.display().to_string();
+        profiles[1].home = root.display().to_string();
+        let check = |kind: usize, name: &str, xvfb: bool, interactive: bool| {
+            let script = plugin_install_command(&profiles[kind], "printf '%s\\n'", Path::new(name));
+            let setup = if xvfb { "Xvfb() { :; }" } else { "" };
+            let out = command("/bin/bash").args(["-c", &format!("PATH=/nonexistent\n{setup}\n{script}")]).output().unwrap();
+            assert!(out.status.success());
+            let extra = if interactive { "--interactive\n" } else { "" };
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{name}\n{extra}"));
+        };
+        check(0, "a 'package'.MSI", false, true);
+        check(0, "archive.zip", false, true);
+        check(0, "setup.exe", true, false);
+        check(0, "effect.prm", false, false);
+        check(1, "setup.exe", false, false);
+        fs::write(&config, "AEGNUX_SHARED=1\n").unwrap();
+        check(1, "setup.exe", false, true);
+        check(1, "setup.7Z", true, false);
+        check(1, "panel.zip", false, false);
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(root.join("wineprefix")).unwrap();
+        fs::write(root.join("wineprefix/.nuxfx-shared"), "").unwrap();
+        check(1, "archive.rar", false, true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_fonts_are_distinct_from_plugin_packages() {
+        for name in ["a.TTF", "b.otf", "c.TtC"] { assert!(is_font(Path::new(name))) }
+        for name in ["a.ttf.exe", "b.zip", "c.prm"] { assert!(!is_font(Path::new(name))) }
+    }
 
     #[test]
     fn a_default_is_known_by_every_way_to_write_it() {

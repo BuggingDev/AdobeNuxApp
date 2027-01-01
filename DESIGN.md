@@ -35,7 +35,7 @@ Cards have extra-large corners, the banner 32 dp, chips small corners, main butt
 ## Layout
 
 - **Title bar**: icon and name, search and commands in the middle, light or dark, window buttons.
-- **Side menu**: Apps, Plug-ins, NuxLink, Activity, Options, Setup, Settings, with names beside the icons. Its button leaves the small rail; the choice is kept. A badge on Apps counts the editors with an update.
+- **Side menu**: Apps, Plug-ins, Fonts, NuxLink, Activity, Options, Setup, Settings, with names beside the icons. Its button leaves the small rail; the choice is kept. A badge on Apps counts the editors with an update.
 - **Apps**: a banner with the state of everything, then one row per editor with its state, **Open** (or what comes first: Update, Set up, Get) and **More**. Details of the selected editor follow.
 - **Buttons**: only what can be done now. One without its input is off; one with nothing to act on is not there.
 - **Editor switch**: at the top of every page that is about one editor.

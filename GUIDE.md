@@ -31,18 +31,20 @@ Fonts and icons are built in.
 |---|---|
 | **Apps** | Both editors: open, update or force close. **More** has the check, the menu entry repair, the last log and the program folder. Below, for the selected one: live memory and processor use, new changes, internet access |
 | **Plug-ins** | Install by dropping files or choosing them, open plug-in apps, remove a plug-in with the icon beside it |
+| **Fonts** | Install Linux fonts for everyone by name or by dropping files |
 | **NuxLink** | Connect the editors, sent clips and their renders, shared effects, Blender, Influx |
 | **Activity** | Output of every job with filters and search, and a command line in the repository folder |
 | **Options** | Every setting of the editor's own config file. Changes wait for **Save**. A changed setting has an icon beside it that resets it to its default. |
 | **Setup** | Install, set up both editors, folders, storage and earlier versions |
 | **Settings** | Color, light and dark, contrast, motion, text size, shortcuts |
 
-The switch at the top of a page selects the editor. Every page then shows that editor.
+The switch at the top of a page selects the editor. Fonts apply to all Linux users regardless of this selection.
 
 | Keys | Action |
 |---|---|
 | Ctrl+K | All commands |
-| Alt+1 to Alt+7 | Pages |
+| Alt+1 to Alt+7 | Editor and settings pages |
+| Alt+8 | Fonts |
 | Ctrl+Enter | Launch the editor |
 | Ctrl+E | Switch the editor |
 | Ctrl+U | Update |
@@ -50,6 +52,26 @@ The switch at the top of a page selects the editor. Every page then shows that e
 
 **Update** runs `git pull --ff-only` in the repository, runs `install.sh` with the installer options
 and repairs the menu entries. A running job can be stopped from the bar at the bottom.
+
+## Linux fonts
+
+Open **Fonts** (Alt+8 or `nuxapps --page=fonts`), type a family name such as `Open Sans` and press Enter.
+**Auto** checks Google Fonts, 1001 Fonts and DaFont in that order. Select a source to use only that site.
+Use the name as written on the site, including spaces. Some families have a different download name.
+If a site blocks direct downloads, drop the downloaded ZIP on **Fonts**.
+
+On X11 or XWayland, drop one or more TTF, OTF or TTC files anywhere in NuxApps to start installation immediately.
+On a Wayland desktop, NuxApps uses a reachable local XWayland display for file drops. Editors keep the
+desktop's original display settings. Without XWayland, use **Choose files** or paste the full path into
+**Font name or file path** and press Enter. Local paths stay offline.
+For ZIP files, use **Fonts** or its **Choose files** button. Other pages handle ZIP files as plug-ins.
+Drop plug-ins and fonts separately. Check the font license before using it in a project.
+**Activity** shows the source page for 1001 Fonts and DaFont downloads.
+
+This feature needs Python 3, Fontconfig (`fc-scan` and `fc-cache`), GNU `install` and a working
+Polkit authentication agent with `pkexec`. NuxApps checks the files before asking for administrator
+approval to copy them into `/usr/local/share/fonts/nuxapps/`. The fonts are available to all Linux users
+regardless of the selected editor. Restart open applications to pick them up.
 
 ## Setup fields
 
@@ -142,6 +164,10 @@ does not scan them.
 
 Close both editors before changing plug-ins. **Plug-ins** lists shared MediaCore effects,
 CEP panels and After Effects scripts. Removing a shared effect affects both editors.
+For PremiereNux installers, Xvfb is optional. Without it, Windows setup uses the local X11 or XWayland
+display, including installers passed through by a shared NuxFX setup. Only run trusted packages because
+interactive setup can access your desktop. With Xvfb installed, supported unattended setups still use a private display.
+
 Each host still checks compatibility and licensing. The NuxFX options include the native
 launcher and experimental CUDA buffer reuse and OpenGL uploads.
 
