@@ -396,6 +396,17 @@ pub fn network_helper() -> std::io::Result<PathBuf> {
     bundled_helper("nux-run", include_bytes!(concat!(env!("OUT_DIR"), "/nux-run")))
 }
 
+/// Writes what the editors' launchers start to pick up new fonts. `nux-fonts`
+/// goes last: launchers look for it.
+pub fn font_watcher() -> std::io::Result<()> {
+    let change = include_bytes!(concat!(env!("OUT_DIR"), "/font-change.exe"));
+    if change.is_empty() { return Ok(()) }
+    bundled_helper("font-change.exe", change)?;
+    bundled_helper("fonts.py", include_bytes!("fonts.py"))?;
+    bundled_helper("nux-fonts", include_bytes!(concat!(env!("OUT_DIR"), "/nux-fonts")))?;
+    Ok(())
+}
+
 fn bundled_helper(name: &str, contents: &[u8]) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = PathBuf::from(home_dir()).join(".local/share/nuxapps");
@@ -721,7 +732,7 @@ pub fn nuxfx_schema() -> &'static [FieldDef] {
         FieldDef { key: "AEGNUX_PREFETCH_MB", label: "Read-ahead (MiB)", description: "Read startup modules into the file cache. 0 disables this, up to 256 MiB.", kind: FIELD_TEXT, placeholder: "64", options: &[] },
         FieldDef { key: "AEGNUX_CUDA_CACHE", label: "CUDA buffer reuse", description: "Experimental. Reuse pinned buffers with the PremiereNux frame library.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_OFF },
         FieldDef { key: "AEGNUX_GL_UPLOAD", label: "OpenGL uploads", description: "Experimental. Upload large textures through buffer objects.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_OFF },
-        FieldDef { key: "AEGNUX_FETCH_UCRT", label: "Microsoft runtime", description: "Download and verify missing UCRT on first launch in a shared prefix.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_OFF },
+        FieldDef { key: "AEGNUX_FETCH_UCRT", label: "Microsoft runtime", description: "Download Microsoft's missing runtime at the next start. After Effects 2027 needs it.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_OFF },
         FieldDef { key: "AEGNUX_REP_MOVSB", label: "Keep rep movsb memcpy", description: "Keep glibc's rep movsb memory copy on Direct3D 12.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_OFF },
         FieldDef { key: "AEGNUX_HIDE_HOME_SCREEN", label: "Hide Home screen", description: "Turn the empty HTML Home screen off.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_ON },
         FieldDef { key: "AEGNUX_COACHMARKS", label: "First-start tips", description: "Show the first-start tips and coach marks.", kind: FIELD_CHOICE, placeholder: "", options: CHOICE_ON },
@@ -2508,9 +2519,6 @@ pub fn font_refresh_env(cmd: &mut Command, profiles: &[Profile]) -> std::io::Res
         let prefix = effective_prefix(p, &cfg);
         let home = effective_home(p, &cfg);
         let runner = effective_runner(p, &cfg, &home);
-        if p.kind == 1 {
-            cmd.env("NUX_FONT_AE", config_path_value(&cfg, "AE_DIR", home.join("AE")).join("AfterFX.exe"));
-        }
         cmd.env(format!("NUX_FONT_PREFIX_{}", p.kind), &prefix)
             .env(format!("NUX_FONT_WINE_{}", p.kind), runner.join("wine"))
             .env(format!("NUX_FONT_MODE_{}", p.kind), network_mode(&prefix, p.kind));

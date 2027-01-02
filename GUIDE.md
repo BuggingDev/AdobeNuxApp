@@ -31,14 +31,14 @@ Fonts and icons are built in.
 |---|---|
 | **Apps** | Both editors: open, update or force close. **More** has the check, the menu entry repair, the last log and the program folder. Below, for the selected one: live memory and processor use, new changes, internet access |
 | **Plug-ins** | Install by dropping files or choosing them, open plug-in apps, remove a plug-in with the icon beside it |
-| **Fonts** | Install Linux fonts for everyone by name or by dropping files |
+| **Fonts** | Install fonts by name or by dropping files |
 | **NuxLink** | Connect the editors, sent clips and their renders, shared effects, Blender, Influx |
 | **Activity** | Output of every job with filters and search, and a command line in the repository folder |
 | **Options** | Every setting of the editor's own config file. Changes wait for **Save**. A changed setting has an icon beside it that resets it to its default. |
 | **Setup** | Install, set up both editors, folders, storage and earlier versions |
 | **Settings** | Color, light and dark, contrast, motion, text size, shortcuts |
 
-The switch at the top of a page selects the editor. Fonts apply to all Linux users regardless of this selection.
+The switch at the top of a page selects the editor. Fonts apply to both editors regardless of this selection.
 
 | Keys | Action |
 |---|---|
@@ -69,20 +69,19 @@ Drop plug-ins and fonts separately. Check the font license before using it in a 
 **Activity** shows the source page for 1001 Fonts and DaFont downloads.
 
 This feature needs Python 3, Fontconfig (`fc-scan` and `fc-cache`), GNU `install` and a working
-Polkit authentication agent with `pkexec`. NuxApps checks the files before asking for administrator
-approval to copy them into `/usr/local/share/fonts/nuxapps/`. The fonts are available to all Linux users
-regardless of the selected editor.
+Polkit authentication agent with `pkexec`. NuxApps checks the files, asks for your password and copies
+them into `/usr/local/share/fonts/nuxapps/`. Every user and program of this computer can use them.
 
-After installation, NuxApps links the files into the Windows Fonts folder and registers them in
-each active Wine prefix. It sends a font change message to each open editor. If After Effects
-responds, NuxApps also links the fonts under `C:\Program Files\Common Files\Adobe\Fonts` and
-asks [After Effects 24.6 or later to rescan that folder](https://ae-scripting.docsforadobe.dev/text/fontsobject/#fontsobjectpollforandpushnonsystemfontfolderschanges).
-Editors that share a prefix use the same Linux files.
+An open editor gets the fonts right away. Open its font menu again to see them. For this NuxApps links
+the files into the Windows Fonts folder of the editor's Wine prefix, registers them there, and has the
+editor's text engine load them and refresh its list. Editors that share a prefix use the same files.
 
-For fonts you installed earlier with NuxApps, open the editor and click **Fonts > Refresh editors**.
-This reuses the installed files without another download or administrator prompt. The **Fonts** page
-shows which editors responded to the notification. Reopen the editor's font menu to check the list.
-If a font is missing, check **Activity** for errors. Some editors cache the list until you restart them.
+Fonts that you install in another way, for example with your desktop's font viewer, a package or a copy
+into `~/.local/share/fonts`, reach an open editor too, a few seconds later. PremiereNux and NuxFX start a
+small watcher, `nux-fonts`, next to the editor for this. NuxApps does not have to be open.
+
+If a font is missing, click **Fonts > Refresh editors**, which repeats this for all fonts installed with
+NuxApps. If that does not help, save your project and restart the editor. **Activity** shows the reason.
 Building live refresh requires an x86-64 compiler and GNU `ld` with `i386pep` support.
 
 ## Setup fields

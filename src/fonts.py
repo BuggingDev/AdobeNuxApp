@@ -1,5 +1,6 @@
-"""Fetch fonts by family name or stage local files for a system-wide Linux install."""
+"""Fetch fonts by family name or from local files, install them for all users and refresh open editors."""
 
+import fcntl
 import hashlib
 import os
 import re
@@ -206,7 +207,7 @@ def open_editors(proc):
                 continue
             mode = current.get(b"NUX_NETWORK_MODE")
             if mode not in ("online", "offline"):
-                mode = os.environ[f"NUX_FONT_MODE_{index}"]
+                mode = os.environ.get(f"NUX_FONT_MODE_{index}", "online")
             wine = Path(os.environ[f"NUX_FONT_WINE_{index}"])
             targets.setdefault(prefix, (wine, mode, set()))[2].add(EDITORS[index])
         except (OSError, UnicodeError, RuntimeError):
@@ -237,6 +238,9 @@ def notify_prefix(prefix, wine, mode, files, editors):
     folder = prefix / "drive_c/windows/Fonts"
     if folder.resolve(strict=True) != folder or not (prefix / "system.reg").is_file():
         raise ValueError("Missing or redirected Windows Fonts directory")
+    for link in folder.glob("NuxApps-*"):
+        if link.is_symlink() and not link.exists():
+            link.unlink()  # Its font was removed from Linux.
     paths = []
     for font in files:
         name = link_font(folder, font)
@@ -245,7 +249,8 @@ def notify_prefix(prefix, wine, mode, files, editors):
     env = dict(os.environ, WINEPREFIX=str(prefix), WINE_BIN_DIR=str(wine.parent),
                PATH=str(wine.parent) + os.pathsep + os.environ["PATH"], WINEDEBUG="-all")
     mask = sum(1 << i for i, name in enumerate(EDITORS) if name in editors)
-    runner = [os.environ["NUX_FONT_RUN"], mode, wine]
+    # nux-fonts already runs in the editor's network mode and needs no runner.
+    runner = [os.environ["NUX_FONT_RUN"], mode, wine] if "NUX_FONT_RUN" in os.environ else [wine]
     command = [*runner, os.environ["NUX_FONT_NOTIFY"], str(mask)]
     # Bound both the Windows command line and waits for an unresponsive Wine session.
     for start in range(0, len(paths), 256):
@@ -254,61 +259,62 @@ def notify_prefix(prefix, wine, mode, files, editors):
                            stdin=subprocess.DEVNULL, check=True)
         except subprocess.CalledProcessError as error:
             reasons = {3: "Can't open the Wine font registry", 4: "Windows rejected a font",
-                       5: "Can't register a font in Wine", 9: "Premiere Pro didn't respond",
-                       10: "After Effects didn't respond", 11: "Neither editor responded"}
+                       5: "Can't register a font in Wine", 9: "Premiere Pro did not reload its fonts",
+                       10: "After Effects did not reload its fonts", 11: "Neither editor reloaded its fonts"}
             raise ValueError(reasons.get(error.returncode, f"Wine helper exited with {error.returncode}")) from error
-
-    # AE 24.6+ can explicitly poll its shared Adobe Fonts directory. Only
-    # dispatch the fixed script after a running AfterFX window has replied.
-    if "After Effects" in editors and os.environ.get("NUX_FONT_AE"):
-        ae = Path(os.environ["NUX_FONT_AE"])
-        adobe = prefix / "drive_c/Program Files/Common Files/Adobe/Fonts"
-        if adobe.resolve() != adobe or not ae.is_file():
-            raise ValueError("Check the configured After Effects and Adobe Fonts paths")
-        adobe.mkdir(parents=True, exist_ok=True)
-        for font in files:
-            link_font(adobe, font)
-        script = "if (app.fonts && app.fonts.pollForAndPushNonSystemFontFoldersChanges) " \
-                 "{ app.fonts.pollForAndPushNonSystemFontFoldersChanges(); }"
-        subprocess.run([*runner, ae, "-s", script], env=env, cwd=ae.parent, timeout=12,
-                       stdin=subprocess.DEVNULL, check=True)
-        print("Requested an After Effects scan of the Adobe Fonts folder.")
 
 
 def refresh_editors(files, proc=Path("/proc")):
     if not os.environ.get("NUX_FONT_NOTIFY"):
-        print("[Fonts] Live refresh unavailable. See Activity.")
+        print("[Fonts] Installed. Restart Premiere Pro or After Effects to see it.")
         return False
-    targets = open_editors(proc)
-    if not targets:
-        print("[Fonts] No open editor found. Open Premiere Pro or After Effects and try again.")
-        return True
-    errors = []
-    for prefix, (wine, mode, editors) in targets.items():
+    failed, ready = [], set()
+    for prefix, (wine, mode, editors) in open_editors(proc).items():
         label = " and ".join(sorted(editors))
         try:
-            notify_prefix(prefix, wine, mode, files, editors)
-            print(f"{label} responded to WM_FONTCHANGE.")
+            # NuxApps and nux-fonts can see the same new font. One at a time in an editor.
+            turn = os.open(prefix / "drive_c/windows/Fonts", os.O_RDONLY)
+            try:
+                fcntl.flock(turn, fcntl.LOCK_EX)
+                notify_prefix(prefix, wine, mode, files, editors)
+            finally:
+                os.close(turn)
+            ready |= editors
+            print(f"Refreshed the font list of {label}.")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f"[WARN] Could not refresh {label}: {error}. Restart the editor if needed.")
-            errors.append(str(error) if isinstance(error, ValueError) else f"Couldn't refresh {label}")
-    if errors:
-        print(f"[Fonts] {errors[0]}. See Activity.")
+            print(f"[WARN] Could not refresh {label}: {error}")
+            failed.append(label)
+    if failed:
+        print(f"[Fonts] Installed. Save your project and restart {' and '.join(failed)} to see it.")
         return False
-    names = " and ".join(sorted(name for _, _, editors in targets.values() for name in editors))
-    count = "1 font file" if len(files) == 1 else f"{len(files)} font files"
-    print(f"[Fonts] {count} registered. {names} responded. Reopen the font menu.")
+    if ready:
+        print(f"[Fonts] Ready in {' and '.join(sorted(ready))}. Open the font menu again to see it.")
+    else:
+        print("[Fonts] Ready. You will see it when you open Premiere Pro or After Effects.")
     return True
 
 
+def family_of(path):
+    scan = subprocess.run(["fc-scan", "--format", "%{family[0]}\n", path],
+                          capture_output=True, text=True, timeout=15)
+    return scan.stdout.splitlines()[0].strip() if not scan.returncode and scan.stdout.strip() else None
+
+
 def install(args):
+    if args[0] == "added":
+        # nux-fonts saw these appear in the system's font folders.
+        fonts = [Path(p) for p in args[1:] if family_of(p)]
+        if fonts:
+            print(f"New: {', '.join(map(str, fonts))}")
+            refresh_editors(fonts)
+        return
     if args == ["refresh"]:
         fonts = sorted(p for p in ROOT.rglob("*") if p.suffix.lower() in EXTENSIONS
                        and p.is_file() and not p.is_symlink())
         if not fonts:
             raise ValueError("No NuxApps fonts installed yet.")
         if not refresh_editors(fonts):
-            raise ValueError("Live font refresh unavailable. See Activity for details.")
+            raise ValueError("Could not refresh the open editors. Save your project and restart them.")
         return
     with TemporaryDirectory(prefix="nuxapps-fonts-") as folder:
         stage = Path(folder)
@@ -317,11 +323,10 @@ def install(args):
         for path in files:
             if path.suffix == ".txt":
                 continue
-            scan = subprocess.run(["fc-scan", "--format", "%{family[0]}\n", path],
-                                  capture_output=True, text=True, timeout=15)
-            if scan.returncode or not scan.stdout.strip():
+            family = family_of(path)
+            if not family:
                 raise ValueError("Invalid font. No files installed.")
-            print(f"Font: {scan.stdout.splitlines()[0]}")
+            print(f"Font: {family}")
 
         # Only the copy needs administrative privileges. Never run the downloader as root.
         print(f"Installing in {dest}. Approve the system prompt to continue.")
@@ -334,7 +339,7 @@ def install(args):
             refresh_editors(installed)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"[WARN] Could not check open editors: {error}")
-            print("[Fonts] Installed. Could not check open editors. See Activity.")
+            print("[Fonts] Installed. Restart Premiere Pro or After Effects to see it.")
 
 
 if __name__ == "__main__":
@@ -342,7 +347,7 @@ if __name__ == "__main__":
         install(sys.argv[1:])
     except subprocess.CalledProcessError as error:
         if error.cmd[0] == "fc-cache":
-            sys.exit("Fonts copied, but the font cache could not be refreshed.")
+            sys.exit("Fonts copied, but the font list could not be refreshed.")
         sys.exit("Font installation cancelled or denied." if error.returncode in (126, 127)
                  else "Could not copy the fonts.")
     except (OSError, ValueError, BadZipFile, RuntimeError, subprocess.TimeoutExpired) as error:
