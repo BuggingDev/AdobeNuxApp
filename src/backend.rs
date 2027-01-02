@@ -969,8 +969,74 @@ pub fn new_commits(repo: &Path, base: &str) -> (usize, String) {
     (count, if count > 0 { git(&["log", "--oneline", "--no-merges", "--max-count=8"]).unwrap_or_default() } else { String::new() })
 }
 
+/// Built by GitHub for get.sh, and not on this computer.
+pub const RELEASE: bool = option_env!("NUXAPPS_RELEASE").is_some();
+pub const BUILT_FROM: Option<&str> = option_env!("NUXAPPS_COMMIT");
+const RELEASES: &str = "https://github.com/BuggingDev/AdobeNuxApp/releases/latest/download";
+
+/// The newest release, when it was built from another commit than this program:
+/// the number of its changes and the changes.
+pub fn check_release() -> (usize, String) {
+    let about = run_capture("curl", &["-fsSL", "--max-time", "12", &format!("{RELEASES}/nuxapps.txt")], None).unwrap_or_default();
+    release_changes(&about, BUILT_FROM.unwrap_or_default())
+}
+
+fn release_changes(about: &str, built: &str) -> (usize, String) {
+    let Some((head, changes)) = about.split_once("\n\n") else { return (0, String::new()) };
+    let commit = head.lines().find_map(|l| l.strip_prefix("commit ")).unwrap_or_default();
+    if commit.len() != 40 || commit == built { return (0, String::new()) }
+    let changes: Vec<&str> = changes.lines().filter(|l| !l.is_empty()).collect();
+    (changes.len().max(1), changes.iter().take(8).copied().collect::<Vec<_>>().join("\n"))
+}
+
+/// get.sh downloads, checks and installs the newest release.
+pub fn release_command() -> String { format!("sh -c {}", shq(include_str!("../get.sh"))) }
+
+fn own_files() -> [PathBuf; 3] {
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from(home_dir()).join(".local/share"), PathBuf::from);
+    [own_program(), data.join("icons/nuxapps.svg"), data.join("applications/nuxapps.desktop")]
+}
+
+fn refresh_menu(entry: &Path) {
+    let _ = command("update-desktop-database").arg("-q").arg(entry.parent().unwrap_or(entry)).stderr(Stdio::null()).status();
+}
+
+/// Whether this is the program that the menu entry starts.
+pub fn runs_installed() -> bool {
+    std::env::current_exe().and_then(fs::canonicalize).is_ok_and(|me| fs::canonicalize(own_program()).is_ok_and(|own| own == me))
+}
+
+/// Puts this program where the menu entry expects it.
+pub fn install_self() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let [program, icon, entry] = own_files();
+    for file in [&program, &icon, &entry] { fs::create_dir_all(file.parent().unwrap_or(file))? }
+    if !runs_installed() {
+        // A new file under the same name, so a NuxApps that is open keeps running.
+        let new = program.with_extension("new");
+        fs::copy(std::env::current_exe()?, &new)?;
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&new, &program)?;
+    }
+    fs::write(&icon, include_str!("../assets/nuxapps.svg"))?;
+    fs::write(&entry, format!("[Desktop Entry]\nType=Application\nName=NuxApps\nComment=Manage After Effects and Premiere Pro\nExec=\"{}\"\nIcon={}\nCategories=AudioVideo;Video;AudioVideoEditing;\nTerminal=false\n",
+        program.display(), icon.display()))?;
+    refresh_menu(&entry);
+    Ok(())
+}
+
+pub fn remove_self() -> std::io::Result<()> {
+    let files = own_files();
+    for file in &files {
+        match fs::remove_file(file) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e), _ => {} }
+    }
+    refresh_menu(&files[2]);
+    Ok(())
+}
+
 /// The checkout this program was built from, while it is still there.
 pub fn own_repo() -> Option<PathBuf> {
+    if RELEASE { return None }
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     (repo.join("install.sh").is_file() && repo.join(".git").exists()).then_some(repo)
 }
@@ -981,18 +1047,18 @@ pub fn check_own_updates(repo: &Path) -> (usize, String) {
     let path = repo.to_string_lossy();
     let _ = command("timeout").args(["8", "git", "-C", &path, "fetch", "--quiet", "origin"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    let built = option_env!("NUXAPPS_COMMIT").filter(|c| !c.is_empty()
+    let built = BUILT_FROM.filter(|c| !c.is_empty()
         && run_capture("git", &["-C", &path, "cat-file", "-e", &format!("{c}^{{commit}}")], None).is_some());
     new_commits(repo, built.unwrap_or("HEAD"))
 }
 
 /// A start from the menu may not have rustup's folder in PATH.
 pub fn own_update_command(repo: &Path) -> String {
-    format!("set -e; cd {}; export PATH=\"$PATH:$HOME/.cargo/bin\"; echo 'Pulling...'; git pull --ff-only; echo 'Building. This takes a few minutes.'; sh ./install.sh",
+    format!("set -e; cd {}; export PATH=\"$PATH:$HOME/.cargo/bin\"; echo 'Pulling...'; git pull --ff-only; sh ./install.sh",
         shq(&repo.to_string_lossy()))
 }
 
-/// Where `install.sh` puts the program.
+/// Where the program is installed.
 pub fn own_program() -> PathBuf { PathBuf::from(home_dir()).join(".local/bin/nuxapps") }
 
 pub fn change_summary(commits: &str) -> String {
@@ -1231,9 +1297,10 @@ pub fn installer_options(profile: &Profile) -> Vec<String> {
     let has_source = args.iter().any(|a| matches!(a.as_str(), "--ae-dir" | "--ae-zip" | "--premiere-dir" | "--setup"));
     if !profile.source.trim().is_empty() && !has_source {
         let flag = if profile.kind == 0 {
-            if source.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Set-up.exe")) { "--setup" }
+            if source.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Set-up.exe")) || is_zip(&source)
+                || source.join("Set-up.exe").is_file() && !source.join("Adobe Premiere Pro.exe").is_file() { "--setup" }
             else { "--premiere-dir" }
-        } else if source.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) {
+        } else if is_zip(&source) {
             "--ae-zip"
         } else {
             "--ae-dir"
@@ -1345,6 +1412,31 @@ pub fn install_command(profile: &Profile) -> String {
         shq(&repo.to_string_lossy()),
         install_args(profile)
     )
+}
+
+/// Whether After Effects is installed in the same Wine as Premiere Pro, and so goes with it.
+pub fn in_one_prefix(profiles: &[Profile]) -> bool {
+    let [pr, ae] = profiles else { return false };
+    let prefix = |p: &Profile| fs::canonicalize(effective_prefix(p, &read_config_values(p))).ok();
+    shared_config(ae) || prefix(pr).is_some_and(|dir| prefix(ae) == Some(dir))
+}
+
+/// Both projects bring a script that removes what their installer made. With one
+/// Wine for both, After Effects comes out first: Premiere Pro's script refuses otherwise.
+pub fn uninstall_command(profiles: &[Profile], kind: usize, ae_installed: bool) -> Result<String, String> {
+    let mut script = String::from("set -e\n");
+    let order: &[usize] = if kind == 0 && ae_installed && in_one_prefix(profiles) { &[1, 0] } else { &[kind] };
+    for &k in order {
+        let p = profiles.iter().find(|p| p.kind == k).ok_or("Both profiles are required.")?;
+        let tool = expand_path(&p.repo_path).join("scripts/uninstall.sh");
+        if !tool.is_file() { return Err(format!("Update {} first. Its copy here cannot uninstall yet.", ["PremiereNux", "NuxFX"][k])) }
+        // The job carries the variables of one editor only.
+        let configs = profiles.iter().map(|p| (["PRNUX_CONFIG", "AEGNUX_CONFIG"][p.kind].to_owned(), expand_path(&p.config_path).to_string_lossy().into_owned()));
+        let vars: String = profile_env(p).into_iter().chain(configs).map(|(key, value)| format!(" {key}={}", shq(&value))).collect();
+        script.push_str(&format!("env -u PRNUX_HOME -u AEGNUX_HOME -u WINEPREFIX -u WINE_BIN_DIR -u PP_DIR -u AE_DIR -u DZN_PREFIX{vars} bash {} --yes\n",
+            shq(&tool.to_string_lossy())));
+    }
+    Ok(script)
 }
 
 pub fn update_command(profile: &Profile) -> String {
@@ -2485,15 +2577,18 @@ pub fn is_font_zip(path: &Path) -> bool {
     path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip"))
 }
 
+fn is_zip(path: &Path) -> bool { path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) }
+
 /// Which editor a file or folder holds: 0 Premiere Pro, 1 After Effects, none
 /// for plug-ins and everything else. Of a ZIP only the names are read, by
 /// Python because these packages are often ZIP64.
 pub fn editor_package(path: &Path) -> Option<usize> {
     if path.is_dir() {
         if path.join("AfterFX.exe").is_file() || path.join("Support Files/AfterFX.exe").is_file() { return Some(1) }
-        return path.join("Adobe Premiere Pro.exe").is_file().then_some(0);
+        let setup = path.join("Set-up.exe").is_file() && path.join("products/PPRO").is_dir();
+        return (setup || path.join("Adobe Premiere Pro.exe").is_file()).then_some(0);
     }
-    if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) { return None }
+    if !is_zip(path) { return None }
     let out = command("python3").args(["-I", "-c", "import sys, zipfile\nprint('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()).encode('utf-8', 'replace').decode().lower())"])
         .arg(path).env("PYTHONIOENCODING", "utf-8").output().ok().filter(|o| o.status.success())?;
     let names = String::from_utf8_lossy(&out.stdout);
@@ -2591,6 +2686,30 @@ pub fn search_fonts(source: &str, query: &str) -> std::io::Result<(Vec<FontHit>,
         .env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::null()).output()?;
     if !out.status.success() { return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("The search stopped.").to_owned())) }
     Ok(font_hits(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// A font that NuxApps installed for all users.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnFont {
+    /// Its folder below NuxApps' own font folder.
+    pub folder: String,
+    pub name: String,
+    pub about: String,
+}
+
+pub fn own_fonts() -> Vec<OwnFont> {
+    let out = command("python3").args(["-IB", "-c", include_str!("fonts.py"), "list"])
+        .env("PYTHONIOENCODING", "utf-8").stdin(Stdio::null()).output();
+    out.map_or_else(|_| Vec::new(), |out| read_own_fonts(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn read_own_fonts(list: &str) -> Vec<OwnFont> {
+    list.lines().filter_map(|line| {
+        let [folder, name, files, site] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
+        let site = if site.is_empty() { "From your files" } else { site };
+        let about = if files == "1" { site.to_owned() } else { format!("{site} · {files} files") };
+        Some(OwnFont { folder: folder.into(), name: name.into(), about })
+    }).collect()
 }
 
 pub fn is_web_link(text: &str) -> bool {
@@ -3181,6 +3300,75 @@ assert "--plugins" not in sys.argv
     }
 
     #[test]
+    fn premiere_takes_a_shared_after_effects_along_and_after_effects_leaves_alone() {
+        let root = std::env::temp_dir().join(format!("NuxApps 'remove' {}", std::process::id()));
+        let mut profiles = default_profiles();
+        for p in &mut profiles {
+            let folder = root.join(p.kind.to_string());
+            fs::create_dir_all(folder.join("repo")).unwrap();
+            (p.repo_path, p.home, p.config_path) = (folder.join("repo").display().to_string(), folder.display().to_string(), folder.join("config").display().to_string());
+        }
+        assert!(uninstall_command(&profiles, 1, true).unwrap_err().contains("Update NuxFX first"));
+        for k in 0..2 {
+            fs::create_dir_all(root.join(format!("{k}/repo/scripts"))).unwrap();
+            fs::write(root.join(format!("{k}/repo/scripts/uninstall.sh")),
+                format!("echo \"{k} $* ${{PRNUX_HOME-}}${{AEGNUX_HOME-}} $WINEPREFIX\" >> \"${{{}%/*}}/../log\"\n", ["PRNUX_CONFIG", "AEGNUX_CONFIG"][k])).unwrap();
+        }
+        let prefix = root.join("0/wineprefix");
+        let run = |kind, ae| {
+            let _ = fs::remove_file(root.join("log"));
+            let script = uninstall_command(&profiles, kind, ae).unwrap();
+            assert!(Command::new("bash").args(["-c", &script]).env("PRNUX_HOME", "/wrong").env("AEGNUX_HOME", "/wrong").status().unwrap().success());
+            fs::read_to_string(root.join("log")).unwrap()
+        };
+        let (pr, ae) = (format!("0 --yes {} {}\n", root.join("0").display(), prefix.display()), format!("1 --yes {} {}\n", root.join("1").display(), prefix.display()));
+        // Each has its own Wine.
+        assert_eq!(run(0, true), pr);
+        fs::write(root.join("1/config"), format!("AEGNUX_SHARED=1\nWINEPREFIX={}\n", prefix.display())).unwrap();
+        assert_eq!(run(0, true), format!("{ae}{pr}"));
+        assert_eq!(run(0, false), pr);
+        assert_eq!(run(1, true), ae);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn premiere_sources_reach_the_right_option() {
+        let root = std::env::temp_dir().join(format!("nuxapps-source-{}", std::process::id()));
+        for dir in ["media/products/PPRO", "app"] { fs::create_dir_all(root.join(dir)).unwrap(); }
+        fs::write(root.join("media/Set-up.exe"), "").unwrap();
+        fs::write(root.join("app/Adobe Premiere Pro.exe"), "").unwrap();
+        let mut p = default_profiles().remove(0);
+        for (source, flag) in [("media", "--setup"), ("media/Set-up.exe", "--setup"), ("Premiere.ZIP", "--setup"), ("app", "--premiere-dir")] {
+            p.source = root.join(source).display().to_string();
+            let args = installer_options(&p);
+            assert_eq!(args[args.len() - 2..], [flag.to_string(), p.source.clone()]);
+        }
+        assert_eq!(editor_package(&root.join("media")), Some(0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_release_counts_as_an_update_when_its_commit_differs() {
+        let (commit, other) = ("a".repeat(40), "b".repeat(40));
+        let about = format!("commit {commit}\nsha256 x\n\n1234567 One change\n89abcde Another\n");
+        assert_eq!(release_changes(&about, &other), (2, "1234567 One change\n89abcde Another".into()));
+        assert_eq!(release_changes(&about, &commit), (0, String::new()));
+        assert_eq!(release_changes(&format!("commit {commit}\n\n"), ""), (1, String::new()));
+        for bad in ["", "<html>\n\nNot Found", "commit short\n\nx"] { assert_eq!(release_changes(bad, &other), (0, String::new())); }
+    }
+
+    #[test]
+    fn the_update_command_runs_the_whole_script() {
+        // An address that does not exist: the script has to get as far as the download and stop there.
+        let home = std::env::temp_dir().join(format!("nuxapps-get-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let out = command("sh").args(["-c", &release_command()]).env("HOME", &home).env("NUXAPPS_URL", "file:///nowhere").output().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("The download failed."), "{out:?}");
+    }
+
+    #[test]
     fn separate_installers_then_pair_and_reuse() {
         let root = std::env::temp_dir().join(format!("NuxApps 'suite' {}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -3233,6 +3421,13 @@ assert sys.argv[-2:] == ["--plugins", "both"]
 #[cfg(test)]
 mod font_tests {
     use super::*;
+
+    #[test]
+    fn installed_fonts_name_their_site_and_files() {
+        let fonts = read_own_fonts("dafont/gotham\tGotham\t1\tDaFont\nlocal\tMy Font\t3\t\nnonsense\n");
+        assert_eq!(fonts.iter().map(|f| (&*f.folder, &*f.name, &*f.about)).collect::<Vec<_>>(),
+            [("dafont/gotham", "Gotham", "DaFont"), ("local", "My Font", "From your files · 3 files")]);
+    }
 
     #[test]
     fn only_links_of_one_font_start_by_themselves() {

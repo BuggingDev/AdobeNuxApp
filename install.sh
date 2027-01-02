@@ -1,30 +1,39 @@
 #!/bin/sh
-# Builds NuxApps and adds it to the applications menu of the current user.
-#   ./install.sh            build and install, or update after `git pull`
+# Installs NuxApps from this folder and adds it to the applications menu of the current user.
+#   ./install.sh            install, or update after `git pull`; builds only what GitHub has not built already
+#   ./install.sh --build    always build it here
 #   ./install.sh --remove   remove the program, its icon and its menu entry
 set -eu
 cd "$(dirname "$0")"
 
-bin="$HOME/.local/bin/nuxapps"
-data="${XDG_DATA_HOME:-$HOME/.local/share}"
-icon="$data/icons/nuxapps.svg"
-entry="$data/applications/nuxapps.desktop"
-
-refresh_menu() {
-    if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q "$data/applications" || true; fi
-}
-
+build=
 case "${1:-}" in
     '') ;;
+    --build) build=1 ;;
     --remove)
-        rm -f "$bin" "$icon" "$entry"
-        refresh_menu
+        data="${XDG_DATA_HOME:-$HOME/.local/share}"
+        rm -f "$HOME/.local/bin/nuxapps" "$data/icons/nuxapps.svg" "$data/applications/nuxapps.desktop"
+        if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q "$data/applications" || true; fi
         echo "NuxApps is removed. The editors and ~/.config/nuxapps are still there."
         exit 0 ;;
-    *) sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
 
 if [ "$(id -u)" = 0 ]; then echo "Run this as your own user, without sudo." >&2; exit 1; fi
+
+# GitHub builds every change of the program. When its newest build holds the same program as this folder, take it.
+ready_made() {
+    [ -z "$build" ] && [ "$(uname -m)" = x86_64 ] && command -v git >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || return 1
+    [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null || echo unknown)" ] || return 1
+    commit=$(curl -fsSL --max-time 12 "${NUXAPPS_URL:-https://github.com/BuggingDev/AdobeNuxApp/releases/latest/download}/nuxapps.txt" 2>/dev/null |
+        sed -n 's/^commit \([0-9a-f]\{40\}\)$/\1/p')
+    [ -n "$commit" ] && git merge-base --is-ancestor "$commit" HEAD 2>/dev/null || return 1
+    [ -z "$(tools/program-changes.sh "$commit" 2>/dev/null || echo unknown)" ]
+}
+if ready_made; then
+    if sh ./get.sh; then exit 0; fi
+    echo "Building NuxApps here instead."
+fi
 
 missing=
 command -v git >/dev/null 2>&1 || missing="$missing git"
@@ -48,20 +57,4 @@ NUXAPPS_COMMIT=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
 export NUXAPPS_COMMIT
 cargo build --release --locked
 
-mkdir -p "$(dirname "$bin")" "$(dirname "$icon")" "$(dirname "$entry")"
-# A new file under the same name, so a NuxApps that is open keeps running.
-install -m755 "${CARGO_TARGET_DIR:-target}/release/nuxapps" "$bin.new"
-mv "$bin.new" "$bin"
-install -m644 assets/nuxapps.svg "$icon"
-cat > "$entry" <<END
-[Desktop Entry]
-Type=Application
-Name=NuxApps
-Comment=Manage After Effects and Premiere Pro
-Exec="$bin"
-Icon=$icon
-Categories=AudioVideo;Video;AudioVideoEditing;
-Terminal=false
-END
-refresh_menu
-echo "NuxApps is installed. Open it from your applications menu."
+"${CARGO_TARGET_DIR:-target}/release/nuxapps" --install

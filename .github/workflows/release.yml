@@ -1,0 +1,82 @@
+# Builds the program from each change of the main branch and publishes it, so nobody has to build it.
+# get.sh, install.sh and NuxApps itself take it from the newest release.
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # An old system, so the program also runs on distributions from 2022.
+    container: ubuntu:22.04
+    outputs:
+      new: ${{ steps.notes.outputs.new }}
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential ca-certificates curl fontconfig git libseccomp-dev python3
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: What is new
+        id: notes
+        run: |
+          git config --global --add safe.directory "$PWD"
+          mkdir out
+          last=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/nuxapps.txt" | sed -n 's/^commit //p') || true
+          if [ -n "$last" ] && tools/program-changes.sh "$last" > changes; then :; else git log --oneline --no-merges -1 > changes; fi
+          if [ -s changes ]; then echo new=yes >> "$GITHUB_OUTPUT"; else echo "Nothing in the program changed."; fi
+      - name: Test and build
+        if: steps.notes.outputs.new
+        env:
+          NUXAPPS_RELEASE: 1
+        run: |
+          export NUXAPPS_COMMIT="$GITHUB_SHA"
+          cargo test --locked
+          cargo build --release --locked
+          cp target/release/nuxapps out/
+          out/nuxapps --version
+          { echo "commit $GITHUB_SHA"; echo "sha256 $(sha256sum < out/nuxapps | cut -c1-64)"; echo; head -n 30 changes; } > out/nuxapps.txt
+          cat out/nuxapps.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.notes.outputs.new
+        with:
+          name: nuxapps
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build
+    if: needs.build.outputs.new
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuxapps
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          {
+            echo 'Install or update NuxApps with this command:'
+            printf '\n```sh\ncurl -fsSL https://raw.githubusercontent.com/%s/main/get.sh | sh\n```\n\n' "$GH_REPO"
+            echo 'Or download `nuxapps` below, allow it to run in its file properties, and open it.'
+            printf '\n### Changes\n\n'
+            sed '1,/^$/d; s/^[0-9a-f]* /- /' out/nuxapps.txt
+          } > notes.md
+          gh release create "build-$(echo "$GITHUB_SHA" | cut -c1-12)" out/nuxapps out/nuxapps.txt --target "$GITHUB_SHA" \
+            --latest --title "NuxApps $(date -u +%Y-%m-%d)" --notes-file notes.md

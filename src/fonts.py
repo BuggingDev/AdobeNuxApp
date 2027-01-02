@@ -1,4 +1,4 @@
-"""Search font sites, install fonts from links or files for all users and refresh open editors."""
+"""Search font sites, install and remove fonts for all users and refresh open editors."""
 
 import base64
 import fcntl
@@ -468,15 +468,20 @@ def link_font(folder, font):
     return link.name
 
 
+def drop_links(folder):
+    """Takes away the links to fonts that are not on Linux any more."""
+    for link in folder.glob("NuxApps-*"):
+        if link.is_symlink() and not link.exists():
+            link.unlink(missing_ok=True)
+
+
 def notify_prefix(prefix, wine, mode, files, editors):
     # Expose the files to applications watching the Windows system font directory.
     # Keep one copy on Linux and never replace an existing Wine font.
     folder = prefix / "drive_c/windows/Fonts"
     if folder.resolve(strict=True) != folder or not (prefix / "system.reg").is_file():
         raise ValueError("Missing or redirected Windows Fonts directory")
-    for link in folder.glob("NuxApps-*"):
-        if link.is_symlink() and not link.exists():
-            link.unlink()  # Its font was removed from Linux.
+    drop_links(folder)
     paths = []
     for font in files:
         name = link_font(folder, font)
@@ -536,9 +541,60 @@ def family_of(path):
     return scan.stdout.splitlines()[0].strip() if not scan.returncode and scan.stdout.strip() else None
 
 
+def installed():
+    """What NuxApps installed: {(folder, family): files}. A download is one entry, whatever its files are
+    called inside. Files of the user all share one folder and go by family."""
+    if not ROOT.is_dir():
+        return {}
+    scan = subprocess.run(["fc-scan", "--format", "%{file}\t%{family[0]}\n", ROOT],
+                          capture_output=True, text=True, timeout=60)
+    fonts = {}
+    for line in scan.stdout.splitlines():
+        file, _, family = line.partition("\t")
+        path = Path(file)
+        # A TTC has one line for each font in it.
+        fonts.setdefault(path, family.strip() or path.stem)
+    found = {}
+    for path, family in fonts.items():
+        folder = path.parent.relative_to(ROOT)
+        if len(folder.parts) in (1, 2):
+            found.setdefault((str(folder), family if len(folder.parts) == 1 else ""), []).append((path, family))
+    return {(folder, family or min((f for _, f in files), key=lambda f: (len(f), f))): [p for p, _ in files]
+            for (folder, family), files in found.items()}
+
+
+def list_installed():
+    sites = {slug_for(site): site for site in SOURCES}
+    for (folder, family), files in sorted(installed().items(), key=lambda i: (i[0][1].casefold(), i[0][0])):
+        print(folder, family, len(files), sites.get(folder.split("/")[0], ""), sep="\t")
+
+
+def remove(folder, family):
+    files = installed().get((folder, family))
+    if not files:
+        raise ValueError(f"{family} is not installed any more.")
+    path = ROOT / folder
+    if path.resolve(strict=True) != path or ROOT not in path.parents:
+        raise ValueError("Redirected font folder. Nothing removed.")
+    # A download, or the last of the user's own files, takes its folder along with the license texts.
+    whole = "/" in folder or not any(p.is_file() and p not in files and p.suffix.lower() in EXTENSIONS for p in path.iterdir())
+    print(f"Removing {family}. Approve the system prompt to continue.")
+    subprocess.run(["pkexec", "/usr/bin/rm", "-rf" if whole else "-f", "--", *([path] if whole else files)], check=True)
+    subprocess.run(["fc-cache", ROOT], check=False)
+    for index in range(len(EDITORS)):
+        windows = os.environ.get(f"NUX_FONT_PREFIX_{index}")
+        if windows:
+            drop_links(Path(windows) / "drive_c/windows/Fonts")
+    print(f"{family} is removed. An editor that is open shows it until you restart it.")
+
+
 def install(args):
     if args[0] == "search":
         return search(args[1], args[2])
+    if args[0] == "list":
+        return list_installed()
+    if args[0] == "remove":
+        return remove(args[1], args[2])
     if args[0] == "added":
         # nux-fonts saw these appear in the system's font folders.
         fonts = [Path(p) for p in args[1:] if family_of(p)]
@@ -586,7 +642,9 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as error:
         if error.cmd[0] == "fc-cache":
             sys.exit("Fonts copied, but the font list could not be refreshed.")
-        sys.exit("Font installation cancelled or denied." if error.returncode in (126, 127)
-                 else "Could not copy the fonts.")
+        removal = sys.argv[1] == "remove"
+        if error.returncode in (126, 127):
+            sys.exit("Font removal cancelled or denied." if removal else "Font installation cancelled or denied.")
+        sys.exit("Could not remove the font." if removal else "Could not copy the fonts.")
     except (OSError, ValueError, BadZipFile, RuntimeError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))

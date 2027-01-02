@@ -124,6 +124,7 @@ pub struct Ui {
     pub font_status: Signal<String>,
     pub font_source: Signal<&'static str>,
     pub font_search: Signal<FontSearch>,
+    pub own_fonts: Signal<Vec<OwnFont>>,
     pub nuxlink: Signal<Option<NuxLink>>,
     pub plugin_filter: Signal<String>,
     pub program: Signal<String>,
@@ -236,6 +237,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         font_status: text(),
         font_source: Signal::new(FONT_SOURCES[0]),
         font_search: Signal::new(FontSearch::None),
+        own_fonts: Signal::new(Vec::new()),
         nuxlink: Signal::new(None),
         plugin_filter: text(),
         program: text(),
@@ -347,6 +349,7 @@ fn show_network(profile: &Profile) {
 pub fn page_opened(page: Page) {
     match page {
         Page::Plugins => scan_plugins(false),
+        Page::Fonts => background(own_fonts, |ui, fonts| { ui.own_fonts.set_if_changed(fonts); }),
         Page::NuxLink => look_at_nuxlink(),
         // With the changes that wait for Save.
         Page::Config => show_config(&profile(), true),
@@ -439,9 +442,9 @@ pub fn check_updates_now() {
 
 fn check_own() {
     if ui().restart.get() { return }
-    let Some(repo) = own_repo() else { return };
+    let repo = own_repo();
     ui().checking.update(|n| *n += 1);
-    background(move || check_own_updates(&repo), |ui, (count, commits)| {
+    background(move || repo.map_or_else(check_release, |repo| check_own_updates(&repo)), |ui, (count, commits)| {
         ui.checking.update(|n| *n = n.saturating_sub(1));
         if count > 0 && ui.own_updates.with(|u| u.commits != commits) {
             log(&format!("Updates for NuxApps available:\n{}", commits.lines().map(|l| format!("  - {l}\n")).collect::<String>()));
@@ -454,8 +457,8 @@ pub fn update_own() {
     if !idle() { return }
     if ui().restart.get() { return restart() }
     if !ui().own_updates.with(|u| u.available) { return toast(Notification::info("No new NuxApps version found.").with_key("own")) }
-    let Some(repo) = own_repo() else { return problem("The NuxApps folder it was built from is gone. Clone it again and run ./install.sh there.") };
-    run_job(save_fields(), "NuxApps update", own_update_command(&repo), After::default(), |code| {
+    let script = own_repo().map_or_else(release_command, |repo| own_update_command(&repo));
+    run_job(save_fields(), "NuxApps update", script, After::default(), |code| {
         if code != 0 { return }
         batch(|| {
             ui().own_updates.set(Updates::default());
@@ -1023,6 +1026,31 @@ pub fn kill_app() {
     });
 }
 
+/// Removes an installed editor with everything its installer made.
+pub fn uninstall() {
+    if !idle() { return }
+    let p = save_fields();
+    let kind = p.kind;
+    let profiles = with_state(|s| s.profiles.clone());
+    let other = ui().installs.get()[1].ready;
+    let both = kind == 0 && other && in_one_prefix(&profiles);
+    if ui().running.get().iter().enumerate().any(|(k, on)| on.is_some() && (k == kind || both)) {
+        return problem(if both { "Close both editors first.".into() } else { format!("Close {} first.", EDITORS[kind]) })
+    }
+    let script = match uninstall_command(&profiles, kind, other) { Ok(script) => script, Err(e) => return problem(e) };
+    let name = if both { "Premiere Pro and After Effects" } else { EDITORS[kind] };
+    let text = format!("{} Your projects and media stay. What you saved inside Wine is moved to your home folder first.",
+        if both { "After Effects runs in the Wine of Premiere Pro, so it goes too. Both programs, their plug-ins, settings and caches are deleted." }
+        else { "The program, its plug-ins, settings and cache are deleted." });
+    confirm(ConfirmRequest::new(format!("Uninstall {name}?"), text)
+        .with_accept_label("Uninstall").with_reject_label("Cancel").destructive(), move || {
+        if ui().app.get() != kind || !idle() { return }
+        run_job(p.clone(), &format!("Uninstall {name}"), script.clone(), After { config: true, updates: true, ..After::default() }, |_| {
+            for profile in with_state(|s| s.profiles.clone()) { check_status(&profile, false) }
+        });
+    });
+}
+
 fn wake_monitor() {
     *MONITOR.0.lock().unwrap() = true;
     MONITOR.1.notify_all();
@@ -1158,9 +1186,6 @@ fn offer_editor(kind: usize, source: &Path) {
     }
     select_app(kind);
     open_page(Page::Setup);
-    if kind == 0 && source.is_file() {
-        return problem("This ZIP is Premiere Pro itself, not a plug-in. Extract it, then choose its Set-up.exe here and press Install.")
-    }
     ui().fields.source.set(source.display().to_string());
     save_settings();
     // Install asks by itself then.
@@ -1241,6 +1266,14 @@ pub fn install_font_link(link: &str, name: &str) {
 fn font_job(label: &str, args: &[&str]) {
     ui().font_status.set(String::new());
     run_job(profile(), label, font_command(args), After { fonts: true, ..After::default() }, |_| {});
+}
+
+pub fn remove_font(font: &OwnFont) {
+    let (folder, name) = (font.folder.clone(), font.name.clone());
+    confirm(ConfirmRequest::new(format!("Remove {name}?"), "It is removed for all users of this computer. Projects that use it show another font.")
+        .with_accept_label("Remove").with_reject_label("Cancel").destructive(), move || {
+        if idle() { font_job(&format!("Remove {name}"), &["remove", &folder, &name]); }
+    });
 }
 
 pub fn refresh_fonts() {
@@ -1576,7 +1609,7 @@ pub fn pick(what: Pick) {
         let mut dialog = command("zenity");
         dialog.args(["--file-selection", "--title=NuxApps"]);
         match what {
-            Pick::Source => { dialog.arg(if kind == 1 { "--file-filter=*.zip *.ZIP" } else { "--file-filter=*.exe *.EXE" }); }
+            Pick::Source => { dialog.arg(if kind == 1 { "--file-filter=*.zip *.ZIP" } else { "--file-filter=*.zip *.ZIP *.exe *.EXE" }); }
             Pick::SourceFolder | Pick::PluginFolder => { dialog.arg("--directory"); }
             Pick::Influx => { dialog.arg("--file-filter=*.zip *.ZIP *.7z *.rar *.exe"); }
             Pick::Fonts => { dialog.args(["--multiple", "--separator=\n", "--file-filter=*.ttf *.TTF *.otf *.OTF *.ttc *.TTC *.zip *.ZIP"]); }
