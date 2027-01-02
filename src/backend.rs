@@ -2505,7 +2505,7 @@ pub fn editor_package(path: &Path) -> Option<usize> {
     else { has("/adobe premiere pro.exe", "adobepremierepro").then_some(0) }
 }
 
-pub const FONT_SOURCES: [&str; 4] = ["Auto", "Google Fonts", "1001 Fonts", "DaFont"];
+pub const FONT_SOURCES: [&str; 6] = ["Auto", "Google Fonts", "1001 Fonts", "DaFont", "Font.Download", "FontSpace"];
 
 /// Pass both editors' configured runners to the installer. It checks which
 /// prefixes are still active after the download and the administrator prompt.
@@ -2524,6 +2524,98 @@ pub fn font_refresh_env(cmd: &mut Command, profiles: &[Profile]) -> std::io::Res
             .env(format!("NUX_FONT_MODE_{}", p.kind), network_mode(&prefix, p.kind));
     }
     Ok(())
+}
+
+/// A font one of the sites offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontHit {
+    pub name: String,
+    /// Author, license and site in one line.
+    pub about: String,
+    pub link: String,
+    pub picture: Option<FontPicture>,
+}
+
+/// The font's name written in it: how much ink each pixel has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontPicture { pub width: u32, pub height: u32, pub ink: Vec<u8> }
+
+impl FontPicture {
+    fn read(file: &[u8]) -> Option<Self> {
+        // Sites draw black letters, on white or on nothing.
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(file)).with_guessed_format().ok()?;
+        let mut limits = image::Limits::default();
+        (limits.max_image_width, limits.max_image_height) = (Some(4096), Some(1024));
+        reader.limits(limits);
+        let picture = reader.decode().ok()?.into_luma_alpha8();
+        let (width, height) = picture.dimensions();
+        let ink = |x: u32, y: u32| { let [light, alpha] = picture.get_pixel(x, y).0; let ink = u32::from(255 - light) * u32::from(alpha) / 255; if ink < 16 { 0 } else { ink as u8 } }; // JPEG leaves faint specks.
+        // Cut the empty border, which differs from site to site.
+        let used = |x: u32, y: u32| ink(x, y) > 24;
+        let left = (0..width).find(|&x| (0..height).any(|y| used(x, y)))?;
+        let right = (0..width).rfind(|&x| (0..height).any(|y| used(x, y)))?;
+        let top = (0..height).find(|&y| (0..width).any(|x| used(x, y)))?;
+        let bottom = (0..height).rfind(|&y| (0..width).any(|x| used(x, y)))?;
+        let pixels = (top..=bottom).flat_map(|y| (left..=right).map(move |x| (x, y))).map(|(x, y)| ink(x, y)).collect();
+        Some(Self { width: right - left + 1, height: bottom - top + 1, ink: pixels })
+    }
+
+    /// The letters in one color.
+    pub fn rgba(&self, [r, g, b]: [u8; 3]) -> Vec<u8> { self.ink.iter().flat_map(|a| [r, g, b, *a]).collect() }
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for c in text.bytes().filter(|c| *c != b'=') {
+        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|k| *k == c)?;
+        bits = bits << 6 | value as u32;
+        count += 6;
+        if count >= 8 { count -= 8; out.push((bits >> count) as u8); }
+    }
+    Some(out)
+}
+
+/// What `fonts.py search` printed: the fonts, and the sites that did not answer.
+pub fn font_hits(output: &str) -> (Vec<FontHit>, String) {
+    let hits = output.lines().filter_map(|line| {
+        let [name, author, license, site, link, picture] = line.split('\t').collect::<Vec<_>>().try_into().ok()?;
+        let about = [author, license, site].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        Some(FontHit { name: name.into(), about, link: link.into(), picture: base64(picture).and_then(|file| FontPicture::read(&file)) })
+    }).collect();
+    (hits, output.lines().find_map(|l| l.strip_prefix('!')).unwrap_or_default().to_owned())
+}
+
+pub fn search_fonts(source: &str, query: &str) -> std::io::Result<(Vec<FontHit>, String)> {
+    let out = command("python3").args(["-IB", "-c", include_str!("fonts.py"), "search", source, query])
+        .env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::null()).output()?;
+    if !out.status.success() { return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("The search stopped.").to_owned())) }
+    Ok(font_hits(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn is_web_link(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    !text.contains(char::is_whitespace) && (text.starts_with("https://") || text.starts_with("http://")
+        || ["www.", "dafont.com/", "dl.dafont.com/", "1001fonts.com/", "fonts.google.com/", "font.download/", "fontspace.com/"].iter().any(|s| text.starts_with(s)))
+}
+
+/// A link that surely leads to one font, so it needs no button.
+pub fn is_font_link(text: &str) -> bool {
+    if !is_web_link(text) { return false }
+    let text = text.trim().to_ascii_lowercase();
+    let rest = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let file = path.split(['?', '#']).next().unwrap_or_default();
+    match host.strip_prefix("www.").unwrap_or(host) {
+        "dafont.com" => file.ends_with(".font"),
+        "dl.dafont.com" => path.contains("?f="),
+        "1001fonts.com" => file.ends_with("-font.html") || file.ends_with(".zip"),
+        "fonts.google.com" => file.contains("specimen/"),
+        "font.download" => file.starts_with("font/") || file.starts_with("dl/font/"),
+        "fontspace.com" => file.starts_with("get/family/")
+            || file.rsplit_once("-font-f").is_some_and(|(_, id)| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
+        _ => is_font(Path::new(file)),
+    }
 }
 
 pub fn font_command(args: &[&str]) -> String {
@@ -3135,5 +3227,40 @@ assert sys.argv[-2:] == ["--plugins", "both"]
             assert_eq!(fs::read_to_string(Path::new(&p.home).join("log")).unwrap(), "installed\n");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn only_links_of_one_font_start_by_themselves() {
+        for link in ["https://www.dafont.com/lemon-milk.font", "dafont.com/fr/lemon-milk.font?text=a", "https://dl.dafont.com/dl/?f=lemon_milk",
+            "https://www.1001fonts.com/roboto-font.html", "https://fonts.google.com/specimen/Open+Sans?query=open", "https://example.org/a/My.TTF?raw=1",
+            "https://font.download/font/lemon-milk", "https://www.fontspace.com/lemon-milk-font-f44669", "https://www.fontspace.com/get/family/3w797"] {
+            assert!(is_font_link(link), "{link}");
+        }
+        for text in ["https://www.dafont.com/", "https://www.dafont.com/search.php?q=milk", "https://fonts.google.com/", "https://example.org/a.html", "https://www.dafont.com/le",
+            "https://font.download/search?q=milk", "https://www.fontspace.com/category/food", "https://www.fontspace.com/popular-font-foundry"] {
+            assert!(is_web_link(text) && !is_font_link(text), "{text}");
+        }
+        for text in ["Open Sans", "www", "/home/user/a.ttf", "file:///a.ttf", "see https://www.dafont.com/a.font"] { assert!(!is_web_link(text), "{text}"); }
+    }
+
+    #[test]
+    fn search_output_becomes_fonts_with_trimmed_pictures() {
+        // Black pixel at (2, 1) of a white 4x3 picture.
+        let mut png = Vec::new();
+        let picture = image::GrayImage::from_fn(4, 3, |x, y| image::Luma([if (x, y) == (2, 1) { 0 } else { 255 }]));
+        picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let code: String = png.chunks(3).flat_map(|c| {
+            let n = c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len()));
+            (0..4).map(move |i| if i > c.len() { '=' } else { b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(n >> (18 - 6 * i) & 63) as usize] as char })
+        }).collect();
+        let (hits, silent) = font_hits(&format!("Milk\tJ\u{f6}\t\tDaFont\thttps://d/milk.font\t{code}\nPlain\tA\tFree\tGoogle Fonts\thttps://g\t\nbroken\n!1001 Fonts\n"));
+        assert_eq!((hits.len(), silent.as_str()), (2, "1001 Fonts"));
+        assert_eq!((hits[0].about.as_str(), hits[0].picture.clone()), ("J\u{f6} · DaFont", Some(FontPicture { width: 1, height: 1, ink: vec![255] })));
+        assert_eq!(hits[1].picture, None);
     }
 }
