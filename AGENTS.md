@@ -14,10 +14,14 @@ install -Dm755 target/release/nuxapps ~/.local/bin/nuxapps
 
 `nuxapps --page=plugins` opens a page directly (`home`, `plugins`, `nuxlink`, `activity`, `config`, `setup`, `settings`).
 
+`get.sh` installs the program that `.github/workflows/release.yml` built. Each push to `main` that changes the program publishes
+a release, and every installed NuxApps offers it, so `main` has to work. `NUXAPPS_URL=file:///folder sh get.sh` tries it offline.
+
 ## Tests
 
 ```sh
 cargo test
+python3 -B -m unittest tests.test_fonts
 ```
 
 Test the internet switch's helper (nothing is sent to the internet):

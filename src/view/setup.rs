@@ -6,7 +6,7 @@ use crate::system;
 
 fn installer(kind: usize) -> FlexContainer {
     let f = ui().fields;
-    let (source, about) = if kind == 0 { ("Premiere Pro folder or Set-up.exe", "From a licensed Windows installation.") }
+    let (source, about) = if kind == 0 { ("Premiere Pro folder, ZIP or Set-up.exe", "From a licensed Windows installation.") }
         else { ("Support Files folder or ZIP", "From a licensed Windows installation of After Effects.") };
     col(12.0).with_child(heading(icons::INSTALL_DESKTOP, "Install", about))
         .with_child(row(8.0).with_child(grow(FlexContainer::col()).with_child(setup_field(source, f.source)))

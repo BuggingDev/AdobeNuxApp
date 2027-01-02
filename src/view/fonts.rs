@@ -6,7 +6,7 @@ use iron_engine_ui::widgets::image::{Fit, ImageAlignment};
 
 use super::*;
 use crate::app::{FontSearch, Pick};
-use crate::backend::{FONT_SOURCES, FontHit, FontPicture};
+use crate::backend::{FONT_SOURCES, FontHit, FontPicture, OwnFont};
 
 fn local() -> FlexContainer {
     let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
@@ -80,6 +80,20 @@ fn results(query: &str, hits: &Rc<Vec<FontHit>>, silent: &str, dark: bool) -> Fl
     out
 }
 
+fn own(fonts: &[OwnFont]) -> FlexContainer {
+    let mut out = col(4.0).with_child(text("Installed with NuxApps", TypeRole::TitleMedium).with_heading_level(2));
+    for font in fonts {
+        let (name, shown) = (font.name.clone(), font.clone());
+        let mut item = row(8.0)
+            .with_child(grow(col(2.0)).with_child(line(name.clone(), TypeRole::BodyLarge))
+                .with_child(line(font.about.clone(), TypeRole::BodySmall).with_color_role(ColorRole::OnSurfaceVariant)))
+            .with_child(Md3IconButton::new(icons::DELETE, format!("Remove {name}")).with_tooltip("Remove").with_on_click(move || app::remove_font(&shown)));
+        item.style = item.style.with_padding(4.0, 0.0, 4.0, 0.0);
+        out.add_child(item);
+    }
+    out
+}
+
 pub fn build() -> Box<dyn Widget> {
     let status = ui().font_status;
     let about = Prop::derived(move || {
@@ -108,6 +122,10 @@ pub fn build() -> Box<dyn Widget> {
             }
             parts.add_child(card(FillRole::PrimaryContainer).with_layout_style(inside()).with_child(local()));
             vec![Box::new(parts) as Box<dyn Widget>]
+        })));
+        content.add_child(stage.enter(full(), DynamicView::new(|| ui().own_fonts.get(), move |fonts| {
+            if fonts.is_empty() { return Vec::new() }
+            vec![Box::new(low(own(fonts))) as Box<dyn Widget>]
         })));
     })
 }

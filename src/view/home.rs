@@ -103,6 +103,8 @@ fn app_menu(kind: usize) -> impl Widget + 'static {
             Md3MenuItem::separator(),
             Md3MenuItem::new("log", "Last start's log"),
             Md3MenuItem::new("folder", "Program folder"),
+            Md3MenuItem::separator(),
+            Md3MenuItem::new("remove", "Uninstall"),
         ];
         vec![Box::new(Md3MenuButton::new("More", items).with_icon(icons::MORE_VERT).with_variant(ButtonVariant::Text)
             .with_accessible_label(format!("More for {}", EDITORS[kind]))
@@ -110,6 +112,7 @@ fn app_menu(kind: usize) -> impl Widget + 'static {
                 "check" => app::with_app(kind, app::doctor),
                 "entries" => app::with_app(kind, app::fix_shortcuts),
                 "log" => app::with_app(kind, app::show_launch_log),
+                "remove" => app::with_app(kind, app::uninstall),
                 "folder" => app::with_app(kind, || app::open_folder(&ui().fields.home.get())),
                 _ => {}
             })) as Box<dyn Widget>]

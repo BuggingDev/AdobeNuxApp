@@ -81,6 +81,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.get(1).is_some_and(|a| a == system::COLORS_FLAG) {
         std::process::exit(system::print_picture_colors(Path::new(args.get(2).map_or("".as_ref(), |a| a.as_os_str()))));
     }
+    match args.get(1).and_then(|a| a.to_str()) {
+        Some("--version") => { println!("NuxApps {} {}", env!("CARGO_PKG_VERSION"), backend::BUILT_FROM.unwrap_or("without a commit")); return Ok(()) }
+        Some("--install") => { backend::install_self()?; println!("NuxApps is installed. Open it from your applications menu."); return Ok(()) }
+        Some("--remove") => { backend::remove_self()?; println!("NuxApps is removed. The editors and ~/.config/nuxapps are still there."); return Ok(()) }
+        _ => {}
+    }
+    // Someone who downloads the program and opens it gets it installed by that.
+    if backend::RELEASE && !backend::runs_installed() && backend::install_self().is_ok() {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(backend::own_program()).args(&args[1..]).exec();
+        eprintln!("NuxApps is installed but did not start: {error}");
+    }
     memory::small();
     // One graphics API and only this card's driver: half the memory of the defaults.
     let drivers = vulkan_drivers();

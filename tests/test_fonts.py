@@ -207,6 +207,79 @@ class Fonts(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][0], "fc-scan")
 
 
+class InstalledFonts(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "nuxapps"
+        for name in ("local/a.ttf", "local/b.otf", "local/c.ttf", "local/notice-1.txt", "dafont/milk/x.ttf",
+                     "dafont/milk/y.ttf", "dafont/milk/source.txt"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        families = {"a.ttf": "Mine", "b.otf": "Mine", "c.ttf": "Other", "x.ttf": "Milk Bold", "y.ttf": "Milk"}
+        self.commands = []
+
+        def run(command, **_):
+            command = [str(c) for c in command]
+            self.commands.append(command)
+            if command[0] == "fc-scan":
+                lines = [f"{p}\t{families[p.name]}\n" for p in sorted(self.root.rglob("*")) if p.name in families]
+                return subprocess.CompletedProcess(command, 0, "".join(lines + lines[:1]), "")
+            if command[0] == "pkexec":
+                self.assertEqual(command[1], "/usr/bin/rm")
+                for path in command[4:]:
+                    self.delete(Path(path))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        for target in (patch.object(fonts, "ROOT", self.root), patch.object(fonts.subprocess, "run", side_effect=run)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def delete(self, path):
+        self.assertIn(self.root, path.parents)
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    def call(self, *args):
+        with redirect_stdout(StringIO()) as out:
+            fonts.install(list(args))
+        return out.getvalue()
+
+    def test_a_download_is_one_entry_and_own_files_go_by_family(self):
+        self.assertEqual(self.call("list"), "dafont/milk\tMilk\t2\tDaFont\nlocal\tMine\t2\t\nlocal\tOther\t1\t\n")
+
+    def test_removal_takes_only_that_font(self):
+        self.call("remove", "local", "Mine")
+        self.assertEqual(sorted(p.name for p in (self.root / "local").iterdir()), ["c.ttf", "notice-1.txt"])
+        self.call("remove", "dafont/milk", "Milk")
+        self.assertFalse((self.root / "dafont/milk").exists())
+        self.call("remove", "local", "Other")
+        self.assertFalse((self.root / "local").exists())
+        with self.assertRaisesRegex(ValueError, "not installed any more"):
+            self.call("remove", "local", "Other")
+
+    def test_nothing_outside_the_font_folder_can_be_removed(self):
+        for folder in ("..", "../..", "/etc", "dafont", ""):
+            with self.assertRaisesRegex(ValueError, "not installed any more"):
+                self.call("remove", folder, "Milk")
+        outside = self.root.parent / "outside"
+        (self.root / "dafont/milk").rename(outside)
+        (self.root / "dafont/milk").symlink_to(outside)
+        with patch.object(fonts, "installed", return_value={("dafont/milk", "Milk"): [outside / "x.ttf"]}), \
+                self.assertRaisesRegex(ValueError, "Redirected"):
+            self.call("remove", "dafont/milk", "Milk")
+        self.assertFalse([c for c in self.commands if c[0] == "pkexec"])
+
+    def test_wine_links_of_a_removed_font_go_too(self):
+        folder = self.root.parent / "prefix/drive_c/windows/Fonts"
+        folder.mkdir(parents=True)
+        (folder / "NuxApps-1.ttf").symlink_to(self.root / "dafont/milk/x.ttf")
+        (folder / "NuxApps-2.ttf").symlink_to(self.root / "local/a.ttf")
+        with patch.dict(os.environ, {"NUX_FONT_PREFIX_0": str(self.root.parent / "prefix")}):
+            self.call("remove", "dafont/milk", "Milk")
+        self.assertEqual([p.name for p in folder.iterdir()], ["NuxApps-2.ttf"])
+
+
 class LiveFontRefresh(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

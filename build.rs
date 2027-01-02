@@ -25,6 +25,8 @@ fn main() {
             .args(["-mi386pep", "--no-insert-timestamp", "--subsystem", "windows", "--entry", "start",
                    "--strip-all", "-o"])
             .arg(&helper).arg(object).arg("src/font-change.def").status().is_ok_and(|s| s.success());
+    println!("cargo:rerun-if-env-changed=NUXAPPS_RELEASE");
+    assert!(built || std::env::var_os("NUXAPPS_RELEASE").is_none(), "A release needs the Windows font helper");
     if !built {
         println!("cargo:warning=Live font refresh needs GNU ld with i386pep support");
         std::fs::write(helper, []).expect("write empty helper marker");

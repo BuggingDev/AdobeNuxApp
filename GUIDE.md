@@ -31,7 +31,7 @@ Fonts and icons are built in.
 |---|---|
 | **Apps** | Both editors: open, update or force close. **More** has the check, the menu entry repair, the last log and the program folder. Below, for the selected one: live memory and processor use, new changes, internet access |
 | **Plug-ins** | Install by dropping files or choosing them, open plug-in apps, remove a plug-in with the icon beside it |
-| **Fonts** | Search font sites, or install fonts from links and files |
+| **Fonts** | Search font sites, install fonts from links and files, remove installed ones |
 | **NuxLink** | Connect the editors, sent clips and their renders, shared effects, Blender, Influx |
 | **Activity** | Output of every job with filters and search, and a command line in the repository folder |
 | **Options** | Every setting of the editor's own config file. Changes wait for **Save**. A changed setting has an icon beside it that resets it to its default. |
@@ -83,6 +83,9 @@ Fonts that you install in another way, for example with your desktop's font view
 into `~/.local/share/fonts`, reach an open editor too, a few seconds later. PremiereNux and NuxFX start a
 small watcher, `nux-fonts`, next to the editor for this. NuxApps does not have to be open.
 
+**Installed with NuxApps** at the end of the page lists these fonts. The bin icon removes one for all users, after your
+password. An open editor shows it until you restart it. Fonts installed in another way are not listed.
+
 If a font is missing, click **Fonts > Refresh editors**, which repeats this for all fonts installed with
 NuxApps. If that does not help, save your project and restart the editor. **Activity** shows the reason.
 Building live refresh requires an x86-64 compiler and GNU `ld` with `i386pep` support.
@@ -93,7 +96,7 @@ NuxApps keeps its settings in `~/.config/nuxapps/nuxapps.conf`, separately for e
 
 | Field | Meaning |
 |---|---|
-| Source | Premiere Pro folder or `Set-up.exe`; After Effects `Support Files` folder or ZIP |
+| Source | Premiere Pro folder, ZIP or `Set-up.exe`; After Effects `Support Files` folder or ZIP |
 | Installer options | Options passed to `install.sh` |
 | Install folder | Per-app files and logs. PremiereNux manages the shared prefix and Wine runner. |
 | Repository | Local checkout that updates pull and the installer runs from |
@@ -104,24 +107,36 @@ NuxApps keeps its settings in `~/.config/nuxapps/nuxapps.conf`, separately for e
 
 ## Install the binary and menu entry
 
-```sh
-./install.sh
-```
+GitHub builds each change of the program on Ubuntu 22.04 and publishes it as the newest
+[release](https://github.com/BuggingDev/AdobeNuxApp/releases). `get.sh` downloads it, checks its SHA-256 sum, puts it at
+`~/.local/bin/nuxapps` and writes the menu entry `~/.local/share/applications/nuxapps.desktop`. A downloaded
+`nuxapps` does the same when you open it, and the downloaded file is not needed afterwards.
+This NuxApps updates itself from the releases in a few seconds.
 
-It builds NuxApps, puts it at `~/.local/bin/nuxapps` and writes the menu entry `~/.local/share/applications/nuxapps.desktop`.
-Keep the folder you cloned: NuxApps looks there for its own updates when it opens. **Update NuxApps** on the
-first page pulls them, builds the new version and offers a restart. Changes to documents, pictures and tests alone
-are not shown as an update, for NuxApps and for both editors. To update by hand, run `git pull` and `./install.sh`.
- `./install.sh --remove` takes all three files away and keeps the editors and the settings.
+From a checkout, `./install.sh` takes the same program when it matches the folder and builds it otherwise.
+`./install.sh --build` always builds. A NuxApps that you built keeps looking for updates in that folder, so keep it. **Update NuxApps** on the
+first page installs the new version and offers a restart. Changes to documents, pictures and tests alone
+are not shown as an update, for NuxApps and for both editors. To update by hand, run `get.sh` again, or `git pull` and `./install.sh` in a checkout.
+`~/.local/bin/nuxapps --remove` takes the program, its icon and the menu entry away and keeps the editors and the settings.
+
+## Uninstall an editor
+
+Choose **Uninstall** in the **More** menu of the editor on the **Apps** page. It runs `scripts/uninstall.sh` of PremiereNux or NuxFX,
+which removes the editor with its plug-ins, settings and cache. Projects and media stay. Files that were saved inside its Wine
+are moved to your home folder first; **Activity** names the new folder.
+
+When After Effects shares the Wine of Premiere Pro, it is removed along with Premiere Pro, and NuxApps says so before it starts.
+After Effects can be removed alone. Clips sent with NuxLink and their renders in `~/.local/share/nuxlink` stay in both cases.
 
 ## Set up both
 
 1. Install the [PremiereNux prerequisites](https://github.com/BuggingDev/PremiereNux/blob/main/GUIDE.md#requirements)
    and [NuxFX prerequisites](https://github.com/BuggingDev/NuxFX/blob/main/GUIDE.md#quick-start).
    Use a licensed Windows installation of each editor.
-2. Choose the Premiere Pro folder or `Set-up.exe`. For After Effects choose its `Support Files`
+2. Choose the Premiere Pro folder, a ZIP of it or `Set-up.exe`. For After Effects choose its `Support Files`
    folder or a trusted ZIP containing it. Zenity provides the file and folder pickers.
-   You can also drop the After Effects ZIP anywhere in the window: NuxApps recognizes it and offers to install it.
+   You can also drop the ZIP of either editor anywhere in the window: NuxApps recognizes it and offers to install it.
+   A ZIP of Adobe's setup opens Adobe's own installer, and that way to Premiere Pro is less tested than its installed folder.
    Without Premiere Pro, NuxApps offers to install After Effects on its own and takes `--shared` out of its options.
    Leave the per-app install folders distinct and keep `--shared` in the
    NuxFX install options. PremiereNux supplies the Wine prefix and runner.
