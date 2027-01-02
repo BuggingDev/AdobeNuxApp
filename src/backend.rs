@@ -3365,7 +3365,10 @@ assert "--plugins" not in sys.argv
         let out = command("sh").args(["-c", &release_command()]).env("HOME", &home).env("NUXAPPS_URL", "file:///nowhere").output().unwrap();
         fs::remove_dir_all(&home).unwrap();
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("The download failed."), "{out:?}");
+        // GitHub runs the tests as root, which the script refuses.
+        let root = run_capture("id", &["-u"], None).is_some_and(|id| id.trim() == "0");
+        let expected = if root { "without sudo" } else { "The download failed." };
+        assert!(String::from_utf8_lossy(&out.stderr).contains(expected), "{out:?}");
     }
 
     #[test]
