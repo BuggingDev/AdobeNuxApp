@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use iron_engine_ui::core::graph::ListSignal;
 use iron_engine_ui::prelude::*;
+use iron_engine_ui::services::widget_clipboard;
 
 use crate::backend::*;
 use crate::nuxlink::{self, NuxLink};
@@ -58,6 +59,16 @@ pub struct Install {
     /// Its own internet is off.
     pub offline: bool,
     pub updates: Updates,
+}
+
+/// The list below the font search.
+#[derive(Clone, Default)]
+pub enum FontSearch {
+    #[default]
+    None,
+    Running(String),
+    /// What was searched, the fonts, and the sites that did not answer.
+    Done(String, Rc<Vec<FontHit>>, String),
 }
 
 /// The install fields of the selected editor.
@@ -112,6 +123,7 @@ pub struct Ui {
     pub font_family: Signal<String>,
     pub font_status: Signal<String>,
     pub font_source: Signal<&'static str>,
+    pub font_search: Signal<FontSearch>,
     pub nuxlink: Signal<Option<NuxLink>>,
     pub plugin_filter: Signal<String>,
     pub program: Signal<String>,
@@ -163,6 +175,7 @@ static HANDLE: OnceLock<MainHandle> = OnceLock::new();
 static DIALOGS: OnceLock<DialogService> = OnceLock::new();
 static TOASTS: OnceLock<NotificationController> = OnceLock::new();
 static INVENTORY_SEQ: AtomicU64 = AtomicU64::new(0);
+static FONT_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Process group of the running job, 0 without one.
 static JOB_PID: AtomicU32 = AtomicU32::new(0);
 /// Lines waiting for the interface thread: a busy installer posts one job for many lines.
@@ -222,6 +235,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
         font_family: text(),
         font_status: text(),
         font_source: Signal::new(FONT_SOURCES[0]),
+        font_search: Signal::new(FontSearch::None),
         nuxlink: Signal::new(None),
         plugin_filter: text(),
         program: text(),
@@ -1170,12 +1184,58 @@ fn local_font_path(input: &str) -> Option<PathBuf> {
     (value.contains('/') || is_font(&path) || is_font_zip(&path)).then_some(path)
 }
 
-pub fn download_font() {
-    if !idle() { return }
-    let family = ui().font_family.get().trim().to_string();
-    if family.is_empty() { return problem("Enter a font family name or file path.") }
-    if let Some(path) = local_font_path(&family) { return install_font_files(vec![path]) }
-    font_job(&format!("Install {family} for all users"), &[ui().font_source.get(), &family]);
+/// Takes whatever is in the font field: a name to search, a link or a file.
+pub fn find_font() {
+    let text = ui().font_family.get().trim().to_string();
+    if text.is_empty() { return problem("Type a font name, or paste a link.") }
+    if is_web_link(&text) { return install_font_link(&text, "the font") }
+    if let Some(path) = local_font_path(&text) { return install_font_files(vec![path]) }
+    search_font(text);
+}
+
+/// A pasted font link starts by itself. A typed one waits for Enter.
+pub fn font_text_changed(before: &str, now: &str) {
+    let new = inserted(before, now);
+    if new == 0 || !is_font_link(now) { return }
+    // A link pasted over a similar one changes only a few letters, so ask the clipboard too.
+    let pasted = new > 3 || widget_clipboard().get_text().is_ok_and(|text| text.trim() == now.trim());
+    if pasted { install_font_link(now.trim(), "the font") }
+}
+
+/// How many characters of `now` replaced or joined the text that was there.
+fn inserted(before: &str, now: &str) -> usize {
+    let same = before.chars().zip(now.chars()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (before.chars().count() - same, now.chars().count() - same);
+    new - before.chars().rev().zip(now.chars().rev()).take(old.min(new)).take_while(|(a, b)| a == b).count()
+}
+
+fn search_font(query: String) {
+    let seq = FONT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let source = ui().font_source.get();
+    ui().font_search.set(FontSearch::Running(query.clone()));
+    let words = query.clone();
+    background(move || search_fonts(source, &words), move |ui, result| {
+        if FONT_SEQ.load(Ordering::Relaxed) != seq { return }
+        match result {
+            Ok((hits, silent)) => ui.font_search.set(FontSearch::Done(query, Rc::new(hits), silent)),
+            Err(err) => {
+                ui.font_search.set(FontSearch::None);
+                problem(format!("The font search did not start: {err}"));
+            }
+        }
+    });
+}
+
+/// Another site is chosen: search there for the same name.
+pub fn choose_font_source(name: &'static str) {
+    let ui = ui();
+    ui.font_source.set(name);
+    let query = match ui.font_search.get() { FontSearch::None => return, FontSearch::Running(q) | FontSearch::Done(q, ..) => q };
+    search_font(query);
+}
+
+pub fn install_font_link(link: &str, name: &str) {
+    if idle() { font_job(&format!("Install {name} for all users"), &["link", link]); }
 }
 
 fn font_job(label: &str, args: &[&str]) {
@@ -1638,8 +1698,20 @@ mod tests {
     #[test]
     fn local_font_paths_do_not_go_to_download_sites() {
         let path = PathBuf::from("/home/user/İndirilenler/My Font.ttf");
+        assert!(!is_web_link("/home/user/www.ttf") && !is_web_link("file:///home/user/a.ttf") && !is_web_link("Open Sans"));
         assert_eq!(local_font_path("file:///home/user/%C4%B0ndirilenler/My%20Font.ttf"), Some(path.clone()));
         assert_eq!(local_font_path("'/home/user/İndirilenler/My Font.ttf'"), Some(path));
         assert_eq!(local_font_path("Open Sans"), None);
+    }
+
+    #[test]
+    fn a_paste_is_told_from_typing() {
+        let (long, short) = ("https://www.fontspace.com/lemon-milk-font-f44669", "https://font.download/font/lemon-milk");
+        assert_eq!(inserted("", short), short.len());
+        assert!(inserted(long, short) > 3 && inserted(short, long) > 3);
+        assert_eq!(inserted("a.fon", "a.font"), 1);
+        assert_eq!(inserted("aa", "aaa"), 1);
+        assert_eq!(inserted("a.fontx", "a.font"), 0);
+        assert_eq!(inserted("https://www.dafont.com/a.font", "https://www.dafont.com/b.font"), 1);
     }
 }

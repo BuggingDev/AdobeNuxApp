@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod clipboard;
 mod icons;
 mod nuxlink;
 mod system;
@@ -99,6 +100,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut window = WinitApp::new("NuxApps", 1080, 740).with_single_instance("nuxapps")?;
     if window.hand_off_to_running_instance() { return Ok(()) }
+    // Native Wayland has wl-clipboard, which the interface library uses.
+    if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty()) { clipboard::install() }
     let ui = app::start(window.main_handle(), page);
     if xwayland { app::log("[INFO] Using XWayland for file drops.") }
     if let Ok((desktop, colors)) = desktop.join() {

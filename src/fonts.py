@@ -1,36 +1,40 @@
-"""Fetch fonts by family name or from local files, install them for all users and refresh open editors."""
+"""Search font sites, install fonts from links or files for all users and refresh open editors."""
 
+import base64
 import fcntl
+import gzip
 import hashlib
+import html
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, quote_plus, unquote, unquote_plus, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import BadZipFile, ZipFile
 
 ROOT = Path("/usr/local/share/fonts/nuxapps")
 GOOGLE = "https://raw.githubusercontent.com/google/fonts/main"
-SOURCES = ("Google Fonts", "1001 Fonts", "DaFont")
+SOURCES = ("Google Fonts", "1001 Fonts", "DaFont", "Font.Download", "FontSpace")
 EXTENSIONS = (".ttf", ".otf", ".ttc")
+FONT_STARTS = (b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"true")
 MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
 
 
 class FontRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        url = urlsplit(newurl)
-        if url.scheme != "https" or url.netloc not in (
-            "raw.githubusercontent.com", "1001fonts.com", "www.1001fonts.com",
-            "dl.1001fonts.com", "dl.dafont.com", "www.dafont.com"
-        ):
-            raise ValueError("Unexpected font download redirect.")
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("The link leads to an address without encryption.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -41,11 +45,13 @@ def read_limited(stream, limit):
     return data
 
 
-def download(url, limit, page=None):
-    request = Request(url, headers={"User-Agent": "NuxApps/0.2"})
+def download(url, limit, page=None, timeout=30):
+    request = Request(url, headers={"User-Agent": "NuxApps/0.2", "Accept-Encoding": "gzip"})
     if page:
         request.add_header("Referer", page)
-    with build_opener(FontRedirects()).open(request, timeout=30) as response:
+    with build_opener(FontRedirects()).open(request, timeout=timeout) as response:
+        if response.headers.get("Content-Encoding") == "gzip":
+            return read_limited(gzip.GzipFile(fileobj=response), limit)
         return read_limited(response, limit)
 
 
@@ -53,7 +59,7 @@ def slug_for(family):
     name = unicodedata.normalize("NFKD", family).encode("ascii", "ignore").decode()
     slug = re.sub("[^a-z0-9]+", "-", name.lower()).strip("-")
     if not slug or len(slug) > 100:
-        raise ValueError("Enter a font family name, for example Open Sans.")
+        raise ValueError("That link has no font name.")
     return slug
 
 
@@ -87,7 +93,7 @@ def google_files(slug, stage):
 
 def stage_font(stage, data, suffix):
     # Never use paths supplied by a ZIP. Identical copies share one file.
-    if data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"true"):
+    if data[:4] not in FONT_STARTS:
         raise ValueError("Invalid font file. Nothing installed.")
     (stage / (hashlib.sha256(data).hexdigest() + suffix)).write_bytes(data)
 
@@ -120,45 +126,275 @@ def unpack(data, stage, remaining):
     return remaining
 
 
-def archive_files(source, slug, stage):
-    if source == "1001 Fonts":
-        page = f"https://www.1001fonts.com/{slug}-font.html"
-        url = f"https://www.1001fonts.com/download/{slug}.zip"
-    else:
-        page = f"https://www.dafont.com/{slug}.font"
-        url = "https://dl.dafont.com/dl/?f=" + slug.replace("-", "_")
-    print(f"Check the font license at {page}")
+# ---- search ----
+
+def plain(text):
+    """Letters and digits only, so "LEMON-MILK" and "Lemon Milk" are the same name."""
+    text = unicodedata.normalize("NFKD", text.replace("ı", "i")).casefold()
+    return "".join(c for c in text if c.isalnum())
+
+
+def clean(markup):
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", markup)).split())
+
+
+def first(pattern, text):
+    match = re.search(pattern, text, re.DOTALL)
+    return match[1] if match else ""
+
+
+def google_list():
+    """All families with their popularity, kept for a day: the list is large."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "nuxapps/google-fonts.json"
     try:
-        data = download(url, MAX_FILE, page)
-    except HTTPError as error:
-        if error.code == 404:
-            return None
-        raise
+        if 0 <= time.time() - cache.stat().st_mtime < 86400:
+            return json.loads(cache.read_text())
+    except (OSError, ValueError):
+        pass
+    data = json.loads(download("https://fonts.google.com/metadata/fonts", 32 * 1024 * 1024, timeout=12))
+    families = [[f["family"], ", ".join(f.get("designers", [])[:2]), f.get("popularity", 99999)]
+                for f in data["familyMetadataList"] if f.get("isOpenSource", True)]
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        part = cache.with_suffix(f".{os.getpid()}")
+        part.write_text(json.dumps(families))
+        part.replace(cache)
+    except OSError:
+        pass
+    return families
+
+
+def search_google(query):
+    words = [plain(w) for w in query.split()]
+    found = sorted((f for f in google_list() if plain(query) in plain(f[0]) or all(w in plain(f[0]) for w in words)),
+                   key=lambda f: f[2])
+    return [(name, author, "Free", "https://fonts.google.com/specimen/" + quote_plus(name), "")
+            for name, author, _ in found]
+
+
+def search_1001(query):
+    page = download("https://www.1001fonts.com/search.html?search=" + quote_plus(query), 4 * 1024 * 1024, timeout=12)
+    found = []
+    for item in page.decode("utf-8", "replace").split('class="font-list-item')[1:]:
+        slug = first(r'href="?/download/([a-z0-9-]+)\.zip', item)
+        name = clean(first(r'class="font-title[^>]*>(.*?)<small', item))
+        if slug and name:
+            found.append((name, clean(first(r"rel=\"?author\"?>(.*?)</a>", item)),
+                          clean(html.unescape(first(r'title="This font is ([^"]*)"', item))).capitalize(),
+                          f"https://www.1001fonts.com/{slug}-font.html",
+                          urljoin("https://www.1001fonts.com/", first(r'<img src="?([^ ">]+\.png)', item))))
+    return found
+
+
+def search_dafont(query):
+    page = download("https://www.dafont.com/search.php?q=" + quote_plus(query, encoding="cp1252", errors="replace"),
+                    4 * 1024 * 1024, timeout=12)
+    found = []
+    for item in page.decode("cp1252", "replace").split('class="lv1left dfbg"')[1:]:
+        title = re.sub(r'<span[^>]*class="contain".*?</span>', "", first(r">(.*?)</div>", item), flags=re.DOTALL)
+        name, _, author = title.partition(' by <a')
+        link = first(r'href="([a-z0-9-]+\.font)', item)
+        if link and "dl.dafont.com" in item:
+            # Letters of the query are marked inside the name, so tags must not become spaces.
+            name = " ".join(html.unescape(re.sub(r"<[^>]*>", "", name)).split())
+            found.append((name, clean(first(r">(.*?)</a>", author)), clean(first(r"#copyright\">(.*?)</a>", item)),
+                          "https://www.dafont.com/" + link,
+                          urljoin("https://www.dafont.com/", first(r"background-image:url\(([^)]+\.png)\)", item))))
+    return found
+
+
+def search_font_download(query):
+    page = download("https://font.download/search?q=" + quote_plus(query), 4 * 1024 * 1024, timeout=12)
+    found = []
+    for item in page.decode("utf-8", "replace").split('class="font-list-item')[1:]:
+        slug = first(r"/dl/font/([a-z0-9-]+)\.zip", item)
+        # The site names who uploaded a font, not who made it, and no license.
+        if slug:
+            found.append((clean(first(r"<h5>(.*?)</h5>", item)), "", "", "https://font.download/font/" + slug,
+                          urljoin("https://font.download/", first(r'<img class="font-image.*?src="([^"]+)"', item))))
+    return found
+
+
+def search_fontspace(query):
+    page = download("https://www.fontspace.com/search?q=" + quote_plus(query), 4 * 1024 * 1024, timeout=12)
+    found = []
+    for item in page.decode("utf-8", "replace").split('class="font-container"')[1:]:
+        link = first(r'href="(/[^"]+-font-f[0-9]+)"', item)
+        if link and "/get/family/" in item:
+            found.append((clean(first(r'class="font-name"[^>]*>(.*?)</a>', item)),
+                          clean(first(r'rel="author"[^>]*>(.*?)</a>', item)),
+                          clean(first(r'class="text-bold[^>]*>(.*?)</span>', item)),
+                          "https://www.fontspace.com" + link,
+                          html.unescape(first(r'<img src="(https://see\.fontimg\.com/[^"]+)"', item))))
+    return found
+
+
+SEARCH = dict(zip(SOURCES, (search_google, search_1001, search_dafont, search_font_download, search_fontspace)))
+
+
+def rank(query, name):
+    query, name = plain(query), plain(name)
+    return 0 if name == query else 1 if name.startswith(query) else 2 if query in name else 3
+
+
+def preview(url):
+    try:
+        data = download(url, 512 * 1024, timeout=6) if url else b""
+        return base64.b64encode(data).decode() if data.startswith((b"\x89PNG", b"\xff\xd8\xff")) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def likeness(query, name):
+    return SequenceMatcher(None, plain(query), plain(name)).ratio()
+
+
+def search(source, query):
+    """Prints a line for each font: name, author, license, site, link, picture."""
+    sites = [s for s in SOURCES if source in ("Auto", s)]
+
+    def ask(site, near=False):
+        try:
+            if not near:
+                # Some sites also search descriptions, which brings fonts with unrelated names.
+                words = [plain(w) for w in query.split()]
+                return [f for f in SEARCH[site](query) if any(w in plain(f[0]) for w in words)][:30], None
+            # Nothing has that name. Keep the similar ones of all Google fonts and, on
+            # the other sites, of the fonts that start alike.
+            fonts = SEARCH[site]("" if site == "Google Fonts" else plain(query)[:4 if len(query) < 8 else 5])
+            return [f for f in fonts if likeness(query, f[0]) > 0.7], None
+        except (OSError, ValueError, KeyError) as error:
+            return [], error
+
+    with ThreadPoolExecutor(12) as pool:
+        found, silent = [], []
+        answers = list(pool.map(ask, sites))
+        near = len(plain(query)) > 4 and not any(fonts for fonts, _ in answers)
+        if near:
+            answers = list(pool.map(lambda site: ask(site, True), sites))
+        for site, (fonts, error) in zip(sites, answers):
+            if error:
+                silent.append(site)
+                print(f"{site}: {error}", file=sys.stderr)
+            # The best of each site come first, in place of one site after the other.
+            score = (lambda f: -likeness(query, f[0])) if near else (lambda f: rank(query, f[0]))
+            fonts.sort(key=score)
+            found += [(score(f), place, site, f) for place, f in enumerate(fonts)]
+        found = sorted(found, key=lambda f: f[:2])[:30]
+        pictures = pool.map(preview, [f[3][4] for f in found])
+        for (_, _, site, (name, author, license_name, link, _)), picture in zip(found, pictures):
+            fields = (name, author, license_name, site, link, picture)
+            print("\t".join(" ".join(f.split()) for f in fields))
+    if silent:
+        print("!" + " and ".join(silent))
+
+
+# ---- links ----
+
+def archive_files(site, slug, url, page, stage):
+    print(f"Check the font license at {page}")
+    data = download(url, MAX_FILE, page)
     if not data.startswith(b"PK"):
-        return None
+        raise ValueError(f"{site} does not give this font to programs. Download it in your browser, then drop the ZIP here.")
     unpack(data, stage, MAX_TOTAL)
     (stage / "source.txt").write_text(page + "\n")
-    return ROOT / slug_for(source) / slug
+    return ROOT / slug_for(site) / slug_for(slug)
 
 
-def family_files(source, family, stage):
-    slug = slug_for(family)
-    for site in SOURCES:
-        if source not in ("Auto", site):
-            continue
-        print(f"Looking for {family} on {site}")
-        try:
-            dest = google_files(slug, stage) if site == "Google Fonts" else archive_files(site, slug, stage)
-        except OSError as error:
-            # Never mix a partially downloaded family with another site's files.
-            if source != "Auto" or any(stage.iterdir()):
-                raise
-            print(f"{site}: {error}")
-            continue
-        if dest:
-            return dest
-    raise ValueError(f"Could not download {family}. Check the name or choose another source.")
+def google_link(url, stage):
+    fields = parse_qs(url.query)
+    names = [n for key in ("family", "selection.family") for value in fields.get(key, []) for n in value.split("|")]
+    path = re.search(r"/specimen/([^/]+)", url.path)
+    if path:
+        names = [unquote_plus(path[1])]
+    names = sorted({n.split(":")[0].strip() for n in names} - {""})
+    if len(names) != 1:
+        raise ValueError("Open one font on Google Fonts and copy the link of its page.")
+    print(f"Looking for {names[0]} on Google Fonts")
+    dest = google_files(slug_for(names[0]), stage)
+    if not dest:
+        raise ValueError(f"Google Fonts does not have {names[0]}.")
+    return dest
 
+
+def only_download(site, page, pattern):
+    """The one download on the page of a font. Lists and searches have more."""
+    found = set(re.findall(pattern, download(page, 4 * 1024 * 1024).decode("cp1252", "replace")))
+    if len(found) != 1:
+        raise ValueError(f"Open one font on {site} and copy the link of its page.")
+    return unquote(found.pop())
+
+
+def dafont_link(url, stage):
+    if url.hostname == "dl.dafont.com":
+        slug, page = (parse_qs(url.query).get("f") or [""])[0], url.geturl()
+    else:
+        page = url.geturl()
+        slug = only_download("DaFont", page, r"dl\.dafont\.com/dl/\?f=([^\"&]+)")
+    return archive_files("DaFont", slug, "https://dl.dafont.com/dl/?f=" + quote(slug), page, stage)
+
+
+def link_1001(url, stage):
+    slug = re.search(r"/(?:download/([a-z0-9-]+)\.zip|([a-z0-9-]+)-font\.html)$", url.path)
+    if not slug:
+        raise ValueError("Open one font on 1001 Fonts and copy the link of its page.")
+    slug = slug[1] or slug[2]
+    return archive_files("1001 Fonts", slug, f"https://www.1001fonts.com/download/{slug}.zip",
+                         f"https://www.1001fonts.com/{slug}-font.html", stage)
+
+
+def font_download_link(url, stage):
+    slug = re.match(r"/(?:dl/)?font/([a-z0-9-]+)(?:\.zip)?/?$", url.path)
+    if not slug:
+        raise ValueError("Open one font on Font.Download and copy the link of its page.")
+    return archive_files("Font.Download", slug[1], f"https://font.download/dl/font/{slug[1]}.zip",
+                         f"https://font.download/font/{slug[1]}", stage)
+
+
+def fontspace_link(url, stage):
+    page = url.geturl()
+    family = re.match(r"/get/family/([a-z0-9]+)$", url.path)
+    family = family[1] if family else only_download("FontSpace", page, r"/get/family/([a-z0-9]+)")
+    name = re.match(r"/(.+)-font-f[0-9]+$", url.path)
+    return archive_files("FontSpace", name[1] if name else family, "https://www.fontspace.com/get/family/" + family, page, stage)
+
+
+def file_link(url, stage):
+    """Any other link must lead to the font or ZIP itself."""
+    if url.hostname == "github.com":
+        url = url._replace(path=url.path.replace("/blob/", "/raw/", 1))
+    print(f"Downloading {url.geturl()}")
+    data = download(url.geturl(), MAX_FILE)
+    if data.startswith(b"PK"):
+        unpack(data, stage, MAX_TOTAL)
+    elif data[:4] in FONT_STARTS:
+        stage_font(stage, data, {b"OTTO": ".otf", b"ttcf": ".ttc"}.get(data[:4], ".ttf"))
+    elif data[:4] in (b"wOFF", b"wOF2"):
+        raise ValueError("That is a web font (WOFF). Look for a TTF or OTF of it.")
+    else:
+        raise ValueError("There is no font at that link. Use the page of a font on one of the listed sites, "
+                         "or a link to a TTF, OTF or ZIP file.")
+    (stage / "source.txt").write_text(url.geturl() + "\n")
+    return ROOT / "web" / slug_for(unquote(Path(url.path).stem) or url.hostname)[:100]
+
+
+def link_files(link, stage):
+    url = urlsplit(link if "://" in link else "https://" + link)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError("That is not a web link.")
+    url = url._replace(scheme="https")
+    host = url.hostname.removeprefix("www.")
+    handler = {"fonts.google.com": google_link, "fonts.googleapis.com": google_link, "dafont.com": dafont_link,
+               "dl.dafont.com": dafont_link, "1001fonts.com": link_1001, "font.download": font_download_link,
+               "fontspace.com": fontspace_link}.get(host, file_link)
+    try:
+        return handler(url, stage)
+    except HTTPError as error:
+        raise ValueError("That font is not there any more." if error.code in (404, 410)
+                         else f"{host} answered with error {error.code}. Try again later.") from error
+
+
+# ---- installation ----
 
 def local_files(paths, stage):
     remaining = MAX_TOTAL
@@ -301,6 +537,8 @@ def family_of(path):
 
 
 def install(args):
+    if args[0] == "search":
+        return search(args[1], args[2])
     if args[0] == "added":
         # nux-fonts saw these appear in the system's font folders.
         fonts = [Path(p) for p in args[1:] if family_of(p)]
@@ -318,7 +556,7 @@ def install(args):
         return
     with TemporaryDirectory(prefix="nuxapps-fonts-") as folder:
         stage = Path(folder)
-        dest = local_files(args[1:], stage) if args[0] == "files" else family_files(*args, stage)
+        dest = local_files(args[1:], stage) if args[0] == "files" else link_files(args[1], stage)
         files = sorted(stage.iterdir())
         for path in files:
             if path.suffix == ".txt":

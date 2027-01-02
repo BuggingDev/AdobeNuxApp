@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 import time
 import unittest
-from io import BytesIO
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -29,38 +30,124 @@ class Fonts(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.stage = Path(tmp.name)
 
-    def test_google_family_includes_styles_and_license(self):
+    def test_google_link_includes_styles_and_license(self):
         metadata = b'  filename: "Inter[wght].ttf"\n  filename: "Inter-Italic[wght].ttf"\n'
-        with patch.object(fonts, "download", side_effect=[metadata, b"first", b"second", b"license"]) as get:
-            dest = fonts.family_files("Auto", "Inter", self.stage)
-        self.assertEqual(dest, fonts.ROOT / "google/inter")
-        self.assertIn("Inter%5Bwght%5D.ttf", get.call_args_list[1].args[0])
-        self.assertEqual((self.stage / "OFL.txt").read_bytes(), b"license")
+        for link in ("https://fonts.google.com/specimen/Inter?query=int", "fonts.google.com/specimen/Inter",
+                     "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap"):
+            with patch.object(fonts, "download", side_effect=[metadata, b"first", b"second", b"license"]) as get:
+                dest = fonts.link_files(link, self.stage)
+            self.assertEqual(dest, fonts.ROOT / "google/inter")
+            self.assertIn("Inter%5Bwght%5D.ttf", get.call_args_list[1].args[0])
+            self.assertEqual((self.stage / "OFL.txt").read_bytes(), b"license")
 
-    def test_explicit_1001_fonts_skips_other_sources(self):
+    def test_1001_link(self):
         data = archive({"a/font.TTF": b"\0\1\0\0test", "license.txt": b"license", "run.exe": b"skip"})
         with patch.object(fonts, "download", return_value=data) as get:
-            fonts.family_files("1001 Fonts", "Open Sans", self.stage)
+            dest = fonts.link_files("http://www.1001fonts.com/open-sans-font.html#license", self.stage)
+        self.assertEqual(dest, fonts.ROOT / "1001-fonts/open-sans")
         get.assert_called_once_with("https://www.1001fonts.com/download/open-sans.zip",
                                     fonts.MAX_FILE, "https://www.1001fonts.com/open-sans-font.html")
         self.assertEqual(sorted(p.suffix for p in self.stage.iterdir()), [".ttf", ".txt", ".txt"])
 
-    def test_auto_reaches_dafont_after_missing_families(self):
-        missing = HTTPError("https://example.org", 404, "missing", {}, None)
+    def test_dafont_link_takes_the_name_from_the_page(self):
+        page = b'<a class="dl" href="//dl.dafont.com/dl/?f=lemon_milk" rel="nofollow">'
         data = archive({"../../escape.otf": b"OTTOtest", "__MACOSX/._junk.otf": b"ignore"})
-        with patch.object(fonts, "download", side_effect=[missing] * 3 + [b"<html>", data]) as get:
-            dest = fonts.family_files("Auto", "LEMON   Milk", self.stage)
+        with patch.object(fonts, "download", side_effect=[page, data]) as get:
+            dest = fonts.link_files("https://www.dafont.com/fr/lemon-milk.font?text=a", self.stage)
         self.assertEqual(dest, fonts.ROOT / "dafont/lemon-milk")
         self.assertEqual(get.call_args.args[0], "https://dl.dafont.com/dl/?f=lemon_milk")
         self.assertEqual(len(list(self.stage.glob("*.otf"))), 1)
         self.assertFalse((self.stage / "escape.otf").exists())
+
+    def test_font_download_and_fontspace_links(self):
+        data = archive({"a.ttf": b"\0\1\0\0test"})
+        with patch.object(fonts, "download", return_value=data) as get:
+            self.assertEqual(fonts.link_files("font.download/font/lemon-milk", self.stage), fonts.ROOT / "font-download/lemon-milk")
+        self.assertEqual(get.call_args.args[0], "https://font.download/dl/font/lemon-milk.zip")
+        with patch.object(fonts, "download", side_effect=[b'<a href="/get/family/3w797" download="">', data]) as get:
+            dest = fonts.link_files("https://www.fontspace.com/lemon-milk-font-f44669", self.stage)
+        self.assertEqual(dest, fonts.ROOT / "fontspace/lemon-milk")
+        self.assertEqual(get.call_args.args[0], "https://www.fontspace.com/get/family/3w797")
+
+    def test_links_without_one_font_explain_themselves(self):
+        two = b'dl.dafont.com/dl/?f=a" dl.dafont.com/dl/?f=b"'
+        for link, answer, words in (("https://www.dafont.com/search.php?q=milk", two, "Open one font"),
+                                    ("https://fonts.google.com/", b"", "Open one font"),
+                                    ("https://font.download/search?q=milk", b"", "Open one font"),
+                                    ("https://www.fontspace.com/search?q=milk", b'/get/family/a" /get/family/b"', "Open one font"),
+                                    ("https://www.1001fonts.com/a-font.html", b"<html>", "browser"),
+                                    ("https://example.org/page", b"<html>", "no font at that link"),
+                                    ("https://example.org/a.woff2", b"wOF2....", "web font"),
+                                    ("https://example.org/gone.ttf", HTTPError("", 404, "", {}, None), "not there any more"),
+                                    ("ftp://example.org/a.ttf", b"", "not a web link")):
+            with self.subTest(link), patch.object(fonts, "download", side_effect=[answer]):
+                with self.assertRaisesRegex(ValueError, words):
+                    fonts.link_files(link, self.stage)
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_direct_links(self):
+        with patch.object(fonts, "download", return_value=b"OTTOdata") as get:
+            dest = fonts.link_files("https://github.com/a/b/blob/main/My%20Font.otf", self.stage)
+        self.assertEqual(get.call_args.args[0], "https://github.com/a/b/raw/main/My%20Font.otf")
+        self.assertEqual(dest, fonts.ROOT / "web/my-font")
+        self.assertEqual(len(list(self.stage.glob("*.otf"))), 1)
+
+    def search(self, query, pages, source="Auto"):
+        def download(url, *args, **kwargs):
+            answer = next((v for k, v in pages.items() if k in url), b"")
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        out = StringIO()
+        with patch.object(fonts, "download", download), redirect_stdout(out), redirect_stderr(StringIO()), \
+                patch.dict("os.environ", {"XDG_CACHE_HOME": str(self.stage)}):
+            fonts.install(["search", source, query])
+        return [line.split("\t") for line in out.getvalue().splitlines()]
+
+    GOOGLE = b'{"familyMetadataList": [{"family": "Lemon", "designers": ["A"], "popularity": 5}]}'
+    DAFONT = ('<div class="lv1left dfbg"><span class="highlight">Milk</span>y&nbsp;<span title="Euro" class="contain">&euro;</span>'
+              '  by <a href="x.d1">J\xf6</a></div><a target="_blank" href="./faq.php#copyright">100% Free</a>'
+              '<a class="dl" href="//dl.dafont.com/dl/?f=milky">D</a><div style="background-image:url(/img/p.png)">'
+              '<a href="milky.font"></a></div>').encode("cp1252")
+    FONTS_1001 = (b'<li class="font-list-item font-preview"><span class="font-title muted-label" id=a>Lemon Milk<small><a rel=author>B</a></small>'
+                  b'<a title="This font is free for&lt;br&gt;personal use"></a><a href=/download/lemon-milk.zip></a><img src=//st.test/a.png>'
+                  b'<li class="font-list-item font-preview"><span class="font-title">Swamp<small></small><a href=/download/swamp.zip></a>')
+
+    FONT_DOWNLOAD = (b'<div class="font-list-item mb-4"><h5><a href="https://font.download/font/milk-tea">\n Milk Tea </a></h5>'
+                     b'<img class="font-image " width="825"\n src="https://font.download/images/1/p.jpg"/>'
+                     b'<a href="https://font.download/dl/font/milk-tea.zip">')
+    FONTSPACE = (b'<div class="font-container" style=""><a href="/milk-font-f12" title="" class="font-name">MILK</a>'
+                 b'<a href="/m" itemprop="author" rel="author">marsnev</a><span title="x" class="text-bold buffer1-right"> Personal Use Free </span>'
+                 b'<img src="https://see.fontimg.com/api/a.png?r=fs&amp;h=65"><a href="/get/family/3w"></a></div>'
+                 b'<div class="font-container"><a href="/food-font-f1" class="font-name">Food</a><a href="/get/family/4x"></a></div>')
+
+    def test_search_reads_font_download_and_fontspace(self):
+        pages = {"font.download/search": self.FONT_DOWNLOAD, "p.jpg": b"\xff\xd8\xffx",
+                 "fontspace.com/search": self.FONTSPACE, "a.png?r=fs&h=65": b"\x89PNGx"}
+        self.assertEqual(self.search("milk", pages, "Font.Download"),
+                         [["Milk Tea", "", "", "Font.Download", "https://font.download/font/milk-tea", "/9j/eA=="]])
+        self.assertEqual(self.search("milk", pages, "FontSpace"),
+                         [["MILK", "marsnev", "Personal Use Free", "FontSpace", "https://www.fontspace.com/milk-font-f12", "iVBOR3g="]])
+
+    def test_search_lists_all_sites_with_the_best_name_first(self):
+        found = self.search("Lemon MILK", {"metadata": self.GOOGLE, "1001fonts.com/search": self.FONTS_1001,
+                                           "dafont.com/search": self.DAFONT, ".png": b"\x89PNGx"})
+        self.assertEqual(found, [
+            ["Lemon Milk", "B", "Free for personal use", "1001 Fonts", "https://www.1001fonts.com/lemon-milk-font.html", "iVBOR3g="],
+            ["Milky", "J\xf6", "100% Free", "DaFont", "https://www.dafont.com/milky.font", "iVBOR3g="]])
+
+    def test_search_survives_a_silent_site_and_a_misspelled_name(self):
+        pages = {"metadata": self.GOOGLE, "1001fonts.com": OSError("down"), "dafont.com": b""}
+        self.assertEqual(self.search("lemmon", pages), [
+            ["Lemon", "A", "Free", "Google Fonts", "https://fonts.google.com/specimen/Lemon", ""], ["!1001 Fonts"]])
+        self.assertEqual(self.search("zzqq", pages, "DaFont"), [])
 
     def test_invalid_or_large_packages_never_prompt(self):
         for contents in ({"setup.exe": b"x"}, {"fake.ttf": b"html"}, {"large.ttf": b"OTTO" * 5}):
             with patch.object(fonts, "download", return_value=archive(contents)), \
                     patch.object(fonts, "MAX_TOTAL", 10), patch.object(subprocess, "run") as run:
                 with self.assertRaises(ValueError):
-                    fonts.install(["DaFont", "Sample"])
+                    fonts.install(["link", "https://example.org/a.zip"])
                 run.assert_not_called()
 
     def test_local_zip_and_font_share_one_size_limit(self):
