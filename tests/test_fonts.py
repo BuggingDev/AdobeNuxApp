@@ -1,8 +1,10 @@
 """Offline checks for the embedded font installer. No privilege prompt or network."""
 
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -163,30 +165,15 @@ class LiveFontRefresh(unittest.TestCase):
             self.assertEqual(list(link.parent.iterdir()), [link])
             self.assertNotEqual(inode, link.lstat().st_ino)
 
-    def test_after_effects_scans_shared_adobe_fonts_after_reply(self):
-        prefix = self.editor(1, "AE")
-        ae = prefix / "AfterFX.exe"
-        ae.touch()
-        os.environ["NUX_FONT_AE"] = str(ae)
-        with patch.object(subprocess, "run") as run:
-            self.assertTrue(fonts.refresh_editors([self.font], self.proc))
-            register, poll = run.call_args_list
-            self.assertEqual(register.args[0][4], "2")
-            self.assertEqual(poll.args[0][:3], register.args[0][:3])
-            self.assertEqual(poll.args[0][3:5], [ae, "-s"])
-            self.assertIn("app.fonts.pollForAndPushNonSystemFontFoldersChanges()", poll.args[0][5])
-            adobe = prefix / "drive_c/Program Files/Common Files/Adobe/Fonts"
-            self.assertTrue(next(adobe.iterdir()).samefile(self.font))
-
-    def test_no_script_or_success_if_an_editor_did_not_respond(self):
+    def test_no_success_if_an_editor_did_not_reload(self):
         self.editor(0, "shared")
         self.editor(1, "shared")
-        os.environ["NUX_FONT_AE"] = "AfterFX.exe"
         with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(10, ["wine"])) as run, \
                 patch("builtins.print") as log:
             self.assertFalse(fonts.refresh_editors([self.font], self.proc))
             run.assert_called_once()
-            self.assertIn("After Effects didn't respond", log.call_args.args[0])
+            self.assertIn("After Effects did not reload its fonts", log.call_args_list[0].args[0])
+            self.assertIn("restart After Effects and Premiere Pro", log.call_args.args[0])
 
     def test_separate_prefixes_are_independent_after_a_timeout(self):
         premiere = self.editor(0, "premiere")
@@ -216,14 +203,94 @@ class LiveFontRefresh(unittest.TestCase):
             run.assert_called_once()
             self.assertEqual(link.read_bytes(), b"existing")
 
-    def test_manual_refresh_uses_installed_fonts_without_admin_prompt(self):
+    def test_manual_refresh_uses_installed_fonts(self):
         managed = self.root / "nuxapps"
         managed.mkdir()
         installed = managed / "Salomon.ttf"
         installed.touch()
         (managed / "OFL.txt").touch()
-        with patch.object(fonts, "ROOT", managed), patch.object(fonts, "refresh_editors") as refresh, \
+        with patch.object(fonts, "ROOT", managed), \
+                patch.object(fonts, "refresh_editors") as refresh, \
                 patch.object(subprocess, "run") as run:
             fonts.install(["refresh"])
             refresh.assert_called_once_with([installed])
             run.assert_not_called()
+
+    def test_fonts_from_elsewhere_reach_the_editor_without_a_runner(self):
+        prefix = self.editor(0, "premiere")
+        del os.environ["NUX_FONT_RUN"], os.environ["NUX_FONT_MODE_0"]
+        gone = prefix / "drive_c/windows/Fonts/NuxApps-gone.ttf"
+        gone.symlink_to(self.root / "removed.ttf")
+        fake = self.root / "fake.ttf"
+        fake.write_bytes(b"html")
+        families = {self.font: "New Font", fake: None}
+        with patch.object(fonts, "family_of", lambda p: families[Path(p)]), patch.object(subprocess, "run") as run, \
+                patch.object(fonts, "open_editors", lambda proc, real=fonts.open_editors: real(self.proc)):
+            fonts.install(["added", str(fake)])
+            run.assert_not_called()
+            fonts.install(["added", str(self.font), str(fake)])
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:3], [prefix / "runner/bin/wine", "font-change.exe", "1"])
+        self.assertEqual(len(command), 4)
+        self.assertFalse(gone.is_symlink())
+
+
+class Watcher(unittest.TestCase):
+    """The real nux-fonts with a stand-in for fonts.py."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        source = Path(__file__).parent.parent / "src/nux-fonts.c"
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", self.root / "nux-fonts"], check=True)
+        self.log = self.root / "log"
+        (self.root / "fonts.py").write_text(
+            "import os, sys\n"
+            f"print(*sys.argv[1:], os.environ['NUX_FONT_PREFIX_1'], os.environ['NUX_FONT_WINE_1'], sep='|', "
+            f"file=open({str(self.log)!r}, 'a'))\n")
+        self.fonts = self.root / "data/fonts"
+        self.editor = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(self.editor.wait)
+        self.addCleanup(self.editor.kill)
+
+    def start(self):
+        env = dict(os.environ, HOME=str(self.root), XDG_DATA_HOME=str(self.root / "data"), WINEPREFIX="/prefix")
+        (self.root / "data").mkdir(exist_ok=True)
+        watcher = subprocess.Popen([self.root / "nux-fonts", "1", str(self.editor.pid), "/wine"], env=env)
+        self.addCleanup(watcher.wait)
+        self.addCleanup(watcher.kill)
+        time.sleep(0.5)
+        return watcher
+
+    def lines(self, count):
+        end = time.monotonic() + 6
+        while time.monotonic() < end:
+            if self.log.exists() and len(self.log.read_text().splitlines()) >= count:
+                break
+            time.sleep(0.05)
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_new_fonts_once_and_only_new_ones(self):
+        self.fonts.mkdir(parents=True)
+        (self.fonts / "old.ttf").write_bytes(b"old")
+        watcher = self.start()
+        (self.fonts / "old.ttf").write_bytes(b"changed")
+        (self.fonts / "notes.txt").write_bytes(b"text")
+        (self.fonts / ".hidden.ttf").write_bytes(b"half")
+        folder = self.root / "data/family"
+        folder.mkdir()
+        (folder / "moved.OTF").write_bytes(b"font")
+        shutil.move(folder, self.fonts / "family")
+        self.assertEqual(self.lines(1), [f"added|{self.fonts}/family/moved.OTF|/prefix|/wine"])
+        # The folder that just appeared is watched as well.
+        (self.fonts / "family/later.ttc").write_bytes(b"font")
+        self.assertEqual(self.lines(2)[1:], [f"added|{self.fonts}/family/later.ttc|/prefix|/wine"])
+        self.editor.kill()
+        self.assertEqual(watcher.wait(3), 0)
+
+    def test_first_font_of_a_user_without_a_font_folder(self):
+        self.start()
+        (self.fonts / "first.ttf").write_bytes(b"font")
+        self.assertEqual(self.lines(1), [f"added|{self.fonts}/first.ttf|/prefix|/wine"])

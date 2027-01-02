@@ -1,4 +1,4 @@
-//! System-wide Linux fonts, independent of the selected Wine prefix.
+//! Linux fonts for both editors, independent of the selected Wine prefix.
 
 use super::*;
 use crate::app::Pick;
@@ -38,7 +38,7 @@ pub fn build() -> Box<dyn Widget> {
     let status = ui().font_status;
     let about = Prop::derived(move || {
         let result = status.get();
-        if result.is_empty() { "Install for all Linux users with administrator approval.".to_owned() }
+        if result.is_empty() { "New fonts show up in Premiere Pro and After Effects right away, even while they are open.".to_owned() }
         else { result }
     });
     Stage::new().scrolling("Fonts", about,

@@ -1,12 +1,15 @@
 fn main() {
-    println!("cargo:rerun-if-changed=src/nux-run.c");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let result = std::process::Command::new(&compiler)
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "src/nux-run.c", "-lseccomp", "-o"])
-        .arg(out.join("nux-run"))
-        .status().expect("A C compiler is required");
-    assert!(result.success(), "Install the libseccomp development headers");
+    for (name, libraries, hint) in [("nux-run", &["-lseccomp"][..], "Install the libseccomp development headers"),
+                                    ("nux-fonts", &[], "Cannot build nux-fonts")] {
+        let source = format!("src/{name}.c");
+        println!("cargo:rerun-if-changed={source}");
+        let result = std::process::Command::new(&compiler)
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", &source]).args(libraries).arg("-o").arg(out.join(name))
+            .status().expect("A C compiler is required");
+        assert!(result.success(), "{hint}");
+    }
 
     // GNU ld on x86-64 can link a freestanding Windows helper directly.
     // Keep normal installs available on hosts without the PE linker.

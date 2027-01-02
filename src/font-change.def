@@ -3,7 +3,6 @@ kernel32.GetCommandLineW
 kernel32.ExitProcess
 shell32.CommandLineToArgvW
 gdi32.AddFontResourceW
-user32.PostMessageW
 kernel32.lstrcmpiW
 kernel32.lstrlenW
 advapi32.RegOpenKeyExW
@@ -12,8 +11,16 @@ advapi32.RegSetValueExW
 advapi32.RegCloseKey
 user32.EnumWindows
 user32.GetWindowThreadProcessId
-user32.IsWindowVisible
 kernel32.OpenProcess
 kernel32.QueryFullProcessImageNameW
 kernel32.CloseHandle
-user32.SendMessageTimeoutW
+kernel32.GetModuleHandleW
+kernel32.GetProcAddress
+kernel32.K32EnumProcessModules
+kernel32.K32GetModuleBaseNameW
+kernel32.VirtualAllocEx
+kernel32.VirtualFreeEx
+kernel32.WriteProcessMemory
+kernel32.CreateRemoteThread
+kernel32.WaitForSingleObject
+kernel32.GetExitCodeThread

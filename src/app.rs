@@ -252,6 +252,7 @@ pub fn start(handle: MainHandle, page: Page) -> Ui {
 /// Starts the background work of a new window.
 pub fn begin() {
     if let Err(err) = network_helper() { log(&format!("[ERROR] Network helper: {err}")); }
+    if let Err(err) = font_watcher() { log(&format!("[WARN] New fonts need an editor restart: {err}")); }
     for profile in with_state(|s| s.profiles.clone()) { check_status(&profile, true) }
     check_own();
     refresh_desktop();
@@ -601,16 +602,32 @@ pub fn queue_log(line: String) {
     });
 }
 
-fn stream(reader: impl Read + Send + 'static, fonts: bool) -> thread::JoinHandle<()> {
-    thread::spawn(move || read_stream(reader, |raw| {
-        if let Some(line) = clean_line(&raw) {
+/// Puts the output in the log and returns its last line, which says why a job failed.
+fn stream(reader: impl Read + Send + 'static, fonts: bool) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut last = String::new();
+        read_stream(reader, |raw| {
+            let Some(line) = clean_line(&raw) else { return };
+            if !line.trim().is_empty() { last = line.trim().to_owned() }
             if let Some(status) = line.strip_prefix("[Fonts] ").filter(|_| fonts) {
                 let status = status.to_owned();
                 on_ui(move |ui| ui.font_status.set(status));
             }
             queue_log(line);
-        }
-    }))
+        });
+        last
+    })
+}
+
+/// The reason a job gave for failing, short enough for a message.
+fn reason(code: i32, last: &[String]) -> String {
+    // Errors come on the second stream. Scripts that print them on the first are also covered.
+    let Some(line) = last.iter().rev().find(|l| !l.is_empty()) else { return format!("Exit code {code}.") };
+    let line = ["[ERROR]", "[WARN]", "[Fonts]", "ERROR:", "error:"].iter().fold(line.as_str(), |l, tag| l.strip_prefix(tag).unwrap_or(l)).trim();
+    let mut text: String = line.chars().take(200).collect();
+    if text.len() < line.len() { text.push('…') }
+    else if !text.ends_with(['.', '!', '?']) { text.push('.') }
+    text
 }
 
 /// Shows the end of the newest start's log.
@@ -720,13 +737,14 @@ fn run_job(profile: Profile, label: &str, script: String, after: After, finished
             }
         } else if label != SUITE { apply_profile_env(&mut command, &profile); }
         // Its own group, so Stop reaches everything the script started.
+        let mut last = Vec::new();
         let code = match command.process_group(0).spawn() {
             Ok(mut child) => {
                 JOB_PID.store(child.id(), Ordering::SeqCst);
                 let readers = [child.stdout.take().map(|r| stream(r, after.fonts)), child.stderr.take().map(|r| stream(r, false))];
                 let status = child.wait();
                 JOB_PID.store(0, Ordering::SeqCst);
-                for reader in readers.into_iter().flatten() { let _ = reader.join(); }
+                last.extend(readers.into_iter().flatten().filter_map(|reader| reader.join().ok()));
                 status.ok().map_or(1, |s| s.code().unwrap_or(-1))
             }
             Err(e) => { queue_log(format!("[ERROR] could not start bash: {e}")); 127 }
@@ -743,15 +761,13 @@ fn run_job(profile: Profile, label: &str, script: String, after: After, finished
         let seconds = started.elapsed().as_secs();
         let (title, text) = if code == 0 { (format!("{label} finished"), if seconds == 0 { String::new() } else { format!("It took {}.", span(seconds)) }) }
             else if code == -1 { (format!("{label} stopped"), String::new()) }
-            else { (format!("{label} failed"), format!("Exit code {code}. The activity page has the output.")) };
+            else { (format!("{label} failed"), reason(code, &last)) };
         let quiet = seconds < 10;
         let (notify_title, notify_text) = (title.clone(), text.clone());
         on_ui(move |ui| {
             batch(|| {
                 ui.job.set(None);
-                if after.fonts && ui.font_status.get().is_empty() {
-                    ui.font_status.set("Check Activity for installation and refresh details.".into());
-                }
+                if after.fonts && code != 0 { ui.font_status.set(text.clone()); }
                 if code == 0 { ui.done.update(|n| *n += 1); }
             });
             let message = if text.is_empty() { title } else { format!("{title}. {text}") };
@@ -831,7 +847,16 @@ pub fn clone_repo() {
     if repo.is_dir() { return log(&format!("[INFO] repository already exists: {}", repo.display())) }
     let parent = repo.parent().unwrap_or(Path::new("."));
     let script = format!("mkdir -p {} && git clone {} {}", shq(&parent.to_string_lossy()), shq(&p.repo_url), shq(&repo.to_string_lossy()));
-    run_job(p, "Clone", script, After { updates: true, ..After::default() }, |_| {});
+    let kind = p.kind;
+    let has_source = !p.source.trim().is_empty();
+    run_job(p, &format!("Get {}", APP_NAMES[kind]), script, After { updates: true, ..After::default() }, move |code| {
+        if code != 0 || ui().app.get() != kind { return }
+        // With the editor already chosen there is nothing left to ask.
+        if has_source { install() } else {
+            open_page(Page::Setup);
+            toast(Notification::info(format!("Choose your {} files here, then press Install.", EDITORS[kind])));
+        }
+    });
 }
 
 pub fn setup_both(share: bool) {
@@ -1126,10 +1151,10 @@ fn offer_editor(kind: usize, source: &Path) {
     save_settings();
     // Install asks by itself then.
     if !ui().install().repo_missing && nothing_to_share(&profile()) { return install() }
-    let (title, accept, next): (_, _, fn()) = if ui().install().repo_missing { (format!("Get {} first?", APP_NAMES[kind]), "Get it", clone_repo) }
+    let (title, accept, next): (_, _, fn()) = if ui().install().repo_missing { (format!("Install {name}?"), "Download and install", clone_repo) }
         else { (format!("Install {name}?"), "Install", install) };
     let file = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let text = if ui().install().repo_missing { format!("{file} is {name} itself. {} installs it: get it, then press Install on this page.", APP_NAMES[kind]) }
+    let text = if ui().install().repo_missing { format!("{file} is {name} itself. {} is downloaded first, then installs it to {}.", APP_NAMES[kind], profile().home) }
         else { format!("{file} is {name} itself, not a plug-in. It is installed to {}.", profile().home) };
     confirm(ConfirmRequest::new(title, text).with_accept_label(accept).with_reject_label("Cancel"), next);
 }
@@ -1176,7 +1201,7 @@ pub fn install_font_files(files: Vec<PathBuf>) {
         args.push(path);
     }
     open_page(Page::Fonts);
-    font_job("Linux font installation", &args);
+    font_job("Font installation", &args);
 }
 
 // ---- plug-ins ----
@@ -1597,8 +1622,18 @@ pub fn on_main(f: impl FnOnce(&mut dyn MainContext) + Send + 'static) {
 
 
 #[cfg(test)]
-mod font_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_job_tells_its_own_reason() {
+        let lines = |out: &str, err: &str| [out.to_owned(), err.to_owned()];
+        assert_eq!(reason(1, &lines("Looking for Foo on DaFont", "Could not download Foo. Check the name.")), "Could not download Foo. Check the name.");
+        assert_eq!(reason(1, &lines("x", "error: not enough free space")), "not enough free space.");
+        assert_eq!(reason(1, &lines("[ERROR] no Wine runner", "")), "no Wine runner.");
+        assert_eq!(reason(7, &lines("", "")), "Exit code 7.");
+        assert_eq!(reason(1, &lines("", &"ğ".repeat(300))), format!("{}…", "ğ".repeat(200)));
+    }
 
     #[test]
     fn local_font_paths_do_not_go_to_download_sites() {
